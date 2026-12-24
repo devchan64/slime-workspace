@@ -123,6 +123,56 @@ workspace.lock.yaml의 pending은 아직 통합 검증된 커밋 조합이 없�
 
 `./slime.sh`는 워크스페이스의 `.venv`를 우선 사용합니다. 인수 없이 실행하면 TUI를 열고, `./slime.sh --help`로 명령 목록을 표시합니다.
 
+## 비공개 통합 환경 첫 설치
+
+위 `workspace.local.yaml`을 적용하고 [전체 서비스 예시](#서비스-등록과-재시작)를 루트의 `dev.local.yaml`에 저장합니다. 이 구성은 12개 서비스입니다. 후원 서버, 모델 다운로드와 외부 인증 계정은 필요하지 않습니다.
+
+**기존 환경과 분리할 때는 별도 VM이나 전용 개발 호스트를 사용하세요.** 폴더만 복제하면 고정된 Docker 프로젝트 이름과 포트가 기존 서비스에 연결될 수 있습니다. 빈 환경에서 시작하고 기존 DB 디렉터리, 비밀 파일과 `.local`은 복사하지 마세요.
+
+### 최초 준비
+
+Linux에서 Git, Bash, Python 3.12 이상의 venv·pip, Node.js 22와 npm, Docker Compose, curl, OpenSSL, sha256sum, tar, logrotate, flock, lsof가 필요합니다. 위 시작하기 절차로 루트 가상환경을 준비한 뒤 아래 명령을 루트에서 실행합니다. 각 단계가 성공한 뒤 다음으로 이동하세요.
+
+```bash
+. .venv/bin/activate
+./slime.sh setup
+./slime.sh dev-commands
+(cd slime-server-private && bash scripts/backend.sh dev setup)
+(cd slime-assets && ./scripts/asset.sh dev install && ./scripts/asset.sh dev setup && ./scripts/asset.sh dev check)
+(cd slime-security && bash local_cognito/run.sh setup && bash local_cognito/run.sh accounts)
+```
+
+1. 앞의 두 DB 준비 명령이 편집용 PostgreSQL·Redis와 에셋 DB를 생성합니다. 에셋 검사는 Git의 HEAD를 대조하므로 Git 이력이 있는 작업 폴더에서 진행하세요.
+2. 사용자 전용 test 계정이 필요하면 최초 한 번만 `(cd slime-security && bash local_cognito/run.sh accounts --configure-user)`를 실행해 비밀번호를 입력합니다. 검수용 번호 계정은 회원가입으로 생성할 수 있습니다.
+3. 별도 터미널의 slime-workflow에서 [관리 도구 README](slime-workflow/README.md#시작하기)의 1~3단계를 완료합니다. 관리 환경과 hermes-mcp 설치, 프론트엔드 의존성 설치, 렌더러 설치, GUI 빌드와 `.local/content/connection.yaml` 작성까지 포함합니다. TUI의 gateway Setup만으로는 이 과정이 완료되지 않습니다. TUI로 시작할 경우 같은 서비스를 터미널에서 중복 실행하지 마세요.
+
+### 첫 기동
+
+루트에서 `./slime.sh`를 열고 각 서비스의 시작은 `s → y`로 진행합니다. 설치가 끝나기 전에 전체 시작을 실행하지 마세요.
+
+1. postgres, redis, asset-db의 HEALTHY를 확인합니다. game-db를 시작해 HEALTHY가 되면 cognito를 시작하고 READY를 기다립니다.
+2. api를 선택해 `u → d → y`로 게임 DB와 인증을 준비합니다. api와 worker는 이때 정지 상태여야 합니다. 인증 서비스가 준비되지 않으면 DB가 초기화된 뒤에도 인증 검사에서 실패할 수 있습니다.
+3. gateway를 시작하고 아래 health 응답을 확인합니다. assets와 content를 시작하고 원장 동기화가 끝날 때까지 기다립니다. content는 `--content-only`로 실행합니다. 시작 로그의 18080 안내와 별개로 콘텐츠 API의 실제 포트는 18083입니다.
+4. worker → api → frontend 순으로 시작합니다. api가 READY가 되면 gui를 시작합니다. GUI는 첫 실행 시 프론트엔드 검수 빌드를 만들기 때문에 8770 포트가 열려도 HTTP 응답까지 시간이 걸릴 수 있습니다. `l`로 빌드 진행을 확인합니다.
+
+### 기동 확인과 종료
+
+다른 터미널의 루트에서 실행합니다. 각 curl 명령은 HTTP 오류가 있으면 실패합니다.
+
+```bash
+./slime.sh dev-status
+curl -fsS http://127.0.0.1:18765/healthz
+curl -fsS http://127.0.0.1:8771/management/health
+curl -fsS http://127.0.0.1:18080/readyz
+curl -fsS http://127.0.0.1:8080/v1/auth/local/ready
+curl -fsSL -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8770/
+curl -fsS http://127.0.0.1:8791/internal/v1/content/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consumerDelivery"])'
+```
+
+[관리 화면](http://127.0.0.1:8770/)은 리디렉션 후 200, [게임 화면](http://127.0.0.1:8080/)은 game-cognito 모드로 열립니다. 에셋 전달은 `state=waiting`과 `lastSuccessAt`으로 확인합니다. `retry`와 `database-status HTTP 400`이 함께 보이면 게이트웨이가 시작할 때 읽은 연결 파일의 serviceOrigin과 assetRoot를 대조하세요. 콘텐츠 API는 인증 없는 요청에 401을 반환합니다. 인증된 확인 방법은 [콘텐츠 서버 README](slime-server-private/README.md#워크스페이스에서-콘텐츠-편집-시작)를 참고하세요.
+
+종료할 때는 gui와 frontend, api와 worker, content와 assets 순으로 종료하고 발행 로그를 확인합니다. 그다음 gateway와 cognito를 종료하고 전용 DB와 Redis를 마지막에 정지합니다. 이후 기동에는 기존 계정과 볼륨을 유지하고 최초 설치와 전체 Setup을 생략합니다.
+
 ## 개발 서비스 TUI (Linux)
 
 **데브 스테이지는 소스 변경을 감시하는 워치독이 실행 중인 상태입니다.** TUI는 각 서비스의 기존 워치독을 사용합니다. 먼저 각 저장소의 README에 따라 개발 의존성을 준비하세요.

@@ -36,6 +36,67 @@ class ServiceConfigError(ValueError):
     """Safe CLI diagnostic with field names only, never the supplied value."""
 
 
+def option_values(argv, option):
+    for i, arg in enumerate(argv):
+        if arg == option:
+            yield argv[i + 1] if i + 1 < len(argv) else ""
+        elif arg.startswith(option + "="):
+            yield arg.split("=", 1)[1]
+
+
+def management_port(value, field):
+    if not re.fullmatch(r"[0-9]{4,5}", str(value)) or not 1024 <= int(value) <= 65535:
+        raise ServiceConfigError(f"{field} 포트는 1024~65535 범위여야 합니다.")
+    return int(value)
+
+
+def configure_workflow_ports(services):
+    managed = {}
+    for name, spec in services.items():
+        mode = infra.workflow_mode(spec)
+        if not mode:
+            continue
+        if mode in managed:
+            raise ServiceConfigError(f"워크플로우 {mode} 중복 등록")
+        managed[mode] = spec
+        variable = "MANAGEMENT_GATEWAY_PORT" if mode == "gateway" else "REVIEW_SERVER_PORT"
+        port = management_port(os.getenv(variable) or spec["port"], variable + " 또는 " + name + ".port")
+        if mode == "gui" and (port != 8770 or spec["port"] != 8770):
+            raise ServiceConfigError("gui.port와 REVIEW_SERVER_PORT는 8770만 허용합니다.")
+        args = list(option_values(spec["command"], "--port"))
+        if len(args) > 1 or (args and args[0] != str(port)):
+            raise ServiceConfigError(f"{name}.command --port와 {variable}, {name}.port 설정을 확인하세요.")
+        spec["port"] = port
+        if mode == "gateway" and port != 8771:
+            if not args:
+                spec["command"] = [*spec["command"], "--port", str(port)]
+            spec["tag"] += f":{port}"
+
+    for mode, spec in managed.items():
+        if any(other is not spec and other["port"] == spec["port"] for other in services.values()):
+            raise ServiceConfigError(f"{mode} 포트가 다른 서비스와 중복됩니다.")
+    if "gateway" not in managed:
+        return
+    used = {spec["port"] for spec in services.values()}
+    for agent, default in (("CODEX", 8772), ("ANTIGRAVITY", 8773)):
+        variable = f"SLIME_AGENT_HUB_{agent}_MCP_PORT"
+        port = management_port(os.getenv(variable, default), variable)
+        if port in used:
+            raise ServiceConfigError(f"{variable} 포트가 중복됩니다.")
+        used.add(port)
+
+    if "gui" in managed:
+        gui = managed["gui"]
+        port = managed["gateway"]["port"]
+        url = f"http://127.0.0.1:{port}"
+        urls = list(option_values(gui["command"], "--gateway-url"))
+        target = urls[0] if urls else os.getenv("SLIME_MANAGEMENT_GATEWAY_URL", url)
+        if len(urls) > 1 or target not in (url, f"http://localhost:{port}"):
+            raise ServiceConfigError("gui --gateway-url 또는 SLIME_MANAGEMENT_GATEWAY_URL과 gateway 포트가 일치해야 합니다.")
+        if not urls and port != 8771:
+            gui["command"] = [*gui["command"], "--gateway-url", url]
+
+
 def load(root):
     path = root / "dev.local.yaml"
     if path.exists():
@@ -93,6 +154,7 @@ def load(root):
             raise ServiceConfigError("작업공간 밖 경로")
         spec["pidfile"] = root / ".dev-tui" / (name + ".pid")
         spec["tag"] = f"{root}/{name}"
+    configure_workflow_ports(services)
     infra.batch_steps(services)  # Validate the full graph before enabling controls.
     return services
 
@@ -103,6 +165,11 @@ def matches(spec, argv):
     # Keep the previous API controllable until the first switch to the local adapter.
     if spec.get("profile") == "game-api" and spec.get("auth_setup") and "app.postgres_game_api:create_game_api" in argv[:6]:
         script = "app.postgres_game_api:create_game_api"
+    if infra.workflow_mode(spec) == "gateway":
+        # The launcher prepends environment options before forwarded arguments.
+        ports = list(option_values(argv, "--port"))
+        if (ports[-1] if ports else "8771") != str(spec["port"]):
+            return False
     return any(arg == script or arg.endswith("/" + script) for arg in argv[:6]) and all(
         flag in argv for flag in spec.get("flags", [])
     )

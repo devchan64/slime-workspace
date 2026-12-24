@@ -132,6 +132,56 @@ class DevCommandsTest(unittest.TestCase):
             self.assertIn(f"[{name}] slime-workflow", result.stdout)
             self.assertIn(f"./scripts/workflow.sh {name} --watch", result.stdout)
 
+    def test_workflow_gateway_port_tracks_launcher_watcher_and_probe(self):
+        from unittest.mock import patch
+        from scripts import dev_tui as tui
+        script = self.root / "slime-workflow/scripts/workflow.sh"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        with patch.dict("os.environ", {}, clear=True):
+            default = tui.load(self.root)["gateway"]
+            with patch.dict("os.environ", MANAGEMENT_GATEWAY_PORT="18871"):
+                services = tui.load(self.root)
+                result = self.query()
+        gateway = services["gateway"]
+        self.assertEqual(gateway["port"], 18871)
+        self.assertNotEqual(default["tag"], gateway["tag"])
+        self.assertEqual(gateway["command"][-2:], ["--port", "18871"])
+        self.assertEqual(services["gui"]["port"], 8770)
+        self.assertIn("--gateway-url http://127.0.0.1:18871", result.stdout, result.stderr)
+        argv = ["python", "gateway/server.py", "--watch"]
+        self.assertTrue(tui.matches(default, argv))
+        self.assertFalse(tui.matches(gateway, argv))
+        self.assertTrue(tui.matches(gateway, argv + ["--port", "18871", "--port=18871"]))
+        self.assertFalse(tui.matches(default, argv + ["--port=18871"]))
+        with patch.object(dev_services, "readiness", return_value="READY") as check:
+            dev_services.probe(gateway, ({1}, {1}, True))
+            check.assert_called_once_with(18871, "/management/health", timeout=.35)
+
+    def test_local_workflow_port_validation(self):
+        from unittest.mock import patch
+        from scripts import dev_tui as tui
+        services = {name: dict(self.spec, port=port, command=["./scripts/workflow.sh", name, "--watch"])
+                    for name, port in (("gateway", 18871), ("gui", 8770))}
+        self.config.write_text(yaml.safe_dump({"services": services}))
+        with patch.dict("os.environ", {}, clear=True):
+            local = tui.load(self.root)
+            self.assertEqual(local["gateway"]["command"][-2:], ["--port", "18871"])
+            self.assertEqual(local["gui"]["command"][-1], "http://127.0.0.1:18871")
+            for key, value in (("MANAGEMENT_GATEWAY_PORT", "8770"), ("MANAGEMENT_GATEWAY_PORT", "8772"),
+                               ("MANAGEMENT_GATEWAY_PORT", "65536"), ("REVIEW_SERVER_PORT", "8888"),
+                               ("SLIME_MANAGEMENT_GATEWAY_URL", "http://localhost:8771"),
+                               ("SLIME_MANAGEMENT_GATEWAY_URL", "http://localhost:18871/"),
+                               ("SLIME_MANAGEMENT_GATEWAY_URL", "http://DEMO_VALUE@localhost:18871")):
+                with self.subTest(key=key, value=value), patch.dict("os.environ", {key: value}):
+                    with self.assertRaises(tui.ServiceConfigError) as error:
+                        tui.load(self.root)
+                    self.assertNotIn("DEMO_VALUE", str(error.exception))
+            services["gateway"]["command"].append("--port=8771")
+            self.config.write_text(yaml.safe_dump({"services": services}))
+            with self.assertRaisesRegex(tui.ServiceConfigError, "--port"):
+                tui.load(self.root)
+
     def test_local_gui_requires_healthy_gateway(self):
         from unittest.mock import patch
         from scripts import dev_tui
@@ -235,6 +285,24 @@ class DevCommandsTest(unittest.TestCase):
             self.assertFalse(dev_services.needs_setup(service))
             service["setup_files"] = ["extra"]
             self.assertTrue(dev_services.needs_setup(service))
+
+    def test_workflow_readme_registration_matches_defaults(self):
+        import re
+        from unittest.mock import patch
+        from scripts.dev_tui import load
+
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        blocks = [block for block in re.findall(r"```yaml\n(.*?)\n```", readme, re.S)
+                  if "  gateway:" in block and "  gui:" in block]
+        self.assertEqual(len(blocks), 1)
+        script = self.root / "slime-workflow/scripts/workflow.sh"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        with patch.dict("os.environ", {}, clear=True):
+            defaults = load(self.root)
+            self.config.write_text(blocks[0])
+            local = load(self.root)
+        self.assertEqual(local, {name: defaults[name] for name in ("gateway", "gui")})
 
     def test_onboarding_examples(self):
         import re

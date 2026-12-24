@@ -73,7 +73,7 @@ python3 -c 'from yaml import CSafeLoader'
 
 ## 관리 도구 설치와 기동
 
-[공통 설치](#시작하기) 후 Linux에서 Bash, curl, Python 3.12 이상과 venv·pip, Node.js 22, npm을 준비하세요. 8770~8773 포트가 비어 있어야 합니다. 파일 조회용 관리 화면에는 게임 서버, 에셋 DB, 별도 연결 파일이나 GPU가 필요 없습니다.
+[공통 설치](#시작하기) 후 Linux에서 Bash, curl, Python 3.12 이상과 venv·pip, Node.js 22, npm을 준비하세요. 기본 설정에서는 8770~8773 포트가 비어 있어야 합니다. 파일 조회용 관리 화면에는 게임 서버, 에셋 DB, 별도 연결 파일이나 GPU가 필요 없습니다.
 
 GUI는 첫 기동 때 프론트엔드 검수 빌드(`npm run build:review`)를 자동 실행합니다. 이때 `logrotate`와 `flock`이 필요합니다. 아래 명령을 **TUI를 실행할 셸에서** 먼저 확인하세요. 설치되어 있어도 일반 사용자 PATH에 `/usr/sbin`이 없으면 검수 빌드가 실패합니다.
 
@@ -152,18 +152,62 @@ cd ..
 2. 공개 기본 목록에서 `c`로 선택을 해제하고 `gui` 행에서 `m → s`를 누르세요. `gateway → gui` 순서를 확인하고 `y`로 시작합니다. 개별 시작은 선택을 해제한 뒤 gateway에서 `s → y`를 누르고 준비된 뒤 gui에서 반복합니다.
 3. 두 서비스가 모두 `READY`가 될 때까지 기다리세요. 첫 빌드 중에는 포트가 열려도 `NO REPLY`가 표시될 수 있습니다. GUI는 검수 번들을 빌드한 뒤 에셋을 준비하므로 몇 분이 걸릴 수 있습니다. `l`에서 `frontend-review/heartbeat`의 처리 수가 증가하면 계속 기다리세요. 일괄 시작 시 GUI 준비 대기는 최대 600초입니다. 시간 초과 시 중복 실행하지 말고 `l`로 GUI 로그와 `slime-frontend/.local/logs/build_ui_review-*.log`를 확인하세요.
 
-`dev.local.yaml`은 기본 설정을 대체합니다. 기존 설정에서 같은 동작을 원하면 `gui`에 `requires: [gateway]`, `healthcheck: /management/gui-health`, `timeout: 600`을 지정하세요. 다른 필수 서비스가 있다면 기존 목록에 `gateway`를 추가하세요. `after`에만 등록한 서비스는 함께 선택할 때만 순서에 반영됩니다.
+기동 후에는 아래 [준비 상태 확인](#준비-상태-확인) 명령으로 관리 화면 응답을 확인하세요. 종료할 때는 Esc로 목록에 돌아와 `gui` 행에서 `g → x`를 누르고 `gui → gateway` 두 서비스만 표시되는지 확인한 뒤 `y`를 누르세요. `q`는 TUI만 닫습니다. 다음에는 새 셸에서 위 PATH와 두 명령을 확인하고 루트에서 `./slime.sh`를 열어 1~3번을 반복하세요.
+
+### 기존 로컬 설정에 관리 도구 추가 (선택)
+
+`dev.local.yaml`이 없으면 워크플로우 실행기가 있는 경우 두 서비스가 자동 등록됩니다. 이 경우 아래 YAML을 만들 필요가 없습니다.
+
+파일이 있으면 기본 목록 전체를 대체합니다. 기존 `services:` 아래에 빠진 항목만 병합하세요. 아래 예시만 저장하면 게임과 에셋 서비스가 목록에서 사라집니다. 이미 등록한 서비스의 `requires`와 `after`는 유지하고 GUI의 `requires`에 `gateway`를 포함하세요. `after`는 함께 선택한 서비스의 순서만 지정합니다.
+
+```yaml
+services:
+  gateway:
+    cwd: slime-workflow
+    port: 8771
+    command: [./scripts/workflow.sh, gateway, --watch]
+    setup: [./scripts/workflow.sh, setup, --scope, management]
+    watch: gateway/server.py
+    flags: [--watch]
+    healthcheck: /management/health
+  gui:
+    cwd: slime-workflow
+    port: 8770
+    command: [./scripts/workflow.sh, gui, --watch]
+    setup: [./scripts/workflow.sh, setup, --scope, management]
+    watch: gui/serve.py
+    flags: [--watch]
+    requires: [gateway]
+    healthcheck: /management/gui-health
+    timeout: 600
+```
+
+저장한 뒤 루트에서 `./slime.sh dev-commands`로 두 실행 명령과 기존 서비스가 모두 표시되는지 확인하세요. 설정을 다시 읽으려면 TUI를 닫고 다시 여세요.
+
+### 포트 변경 (선택)
+
+포트를 변경할 때는 기존 설정에서 GUI와 게이트웨이를 순서대로 종료하고 TUI를 닫으세요. 로컬 설정의 `gateway.port`를 수정하거나 아래처럼 셸에서 지정할 수 있습니다. 환경변수가 우선하며 실행·감시·준비 검사와 GUI 연결에 함께 적용됩니다.
+
+```bash
+export MANAGEMENT_GATEWAY_PORT=18871
+./slime.sh dev-commands
+./slime.sh
+```
+
+GUI는 8770으로 고정됩니다. 게이트웨이는 1024~65535 범위에서 다른 서비스 및 Agent Hub MCP 포트와 겹치지 않게 선택하세요. MCP 기본값은 Codex 8772, Antigravity 8773입니다. 직접 지정한 `--port`는 해당 서비스 포트와 일치해야 합니다. GUI의 `--gateway-url` 또는 `SLIME_MANAGEMENT_GATEWAY_URL`을 지정했다면 `http://127.0.0.1:18871`처럼 게이트웨이 포트에 맞추세요. 생략하면 TUI가 연결 주소를 정합니다.
+
+### 준비 상태 확인
+
+다른 터미널에서 확인할 때는 셸에 지정한 환경변수를 그 터미널에도 동일하게 설정하세요. YAML에서만 포트를 변경했다면 아래 `8771`을 해당 값으로 바꾸세요.
 
 다른 터미널의 워크스페이스 루트에서 아래 명령을 실행하세요. 처음 두 HTTP 검사는 TUI의 서비스 준비 상태를 확인합니다. 마지막 검사는 GUI의 리디렉션을 따라 실제 관리 화면이 제공되는지 별도로 확인합니다. 세 응답이 모두 200이면 [관리 화면](http://127.0.0.1:8770/)을 엽니다.
 
 ```sh
 ./slime.sh dev-status
-curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8771/management/health
+curl -fsS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:${MANAGEMENT_GATEWAY_PORT:-8771}/management/health"
 curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8770/management/gui-health
 curl -fsSL -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8770/
 ```
-
-종료할 때는 Esc로 목록에 돌아와 `gui` 행에서 `g → x`를 누르고 `gui → gateway` 두 서비스만 표시되는지 확인한 뒤 `y`를 누르세요. `q`는 TUI만 닫습니다. 다음에는 새 셸에서 위 PATH와 두 명령을 확인하고 루트에서 `./slime.sh`를 열어 1~3번을 반복하세요.
 
 ## 개발 서비스 선택하기
 

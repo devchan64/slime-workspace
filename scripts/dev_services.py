@@ -67,6 +67,9 @@ def display_command(argv):
     compose = argv[:2] == ["docker", "compose"]
     python = Path(argv[0]).name.startswith("python") if argv else False
     for index, arg in enumerate(argv):
+        if (index and argv[index - 1] == "--gateway-url"
+                and re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{4,5}", arg)):
+            continue
         key = re.sub(r"[-_.]", "", arg.partition("=")[0]).lower()
         if (not arg.isprintable() or "://" in arg or "@" in arg
                 or _SENSITIVE.search(key)
@@ -253,14 +256,19 @@ class SetupIssue(NamedTuple):
     required: bool = True
 
 
+def workflow_mode(spec):
+    command = spec.get("command", [])
+    if (len(command) >= 2 and command[0] in ("./scripts/workflow.sh", "scripts/workflow.sh")
+            and command[1] in ("gateway", "gui")):
+        return command[1]
+
+
 def workflow_setup_issues(spec):
     """Read-only checks for the standard workflow launcher, including local overrides."""
-    command = spec.get("command", [])
-    if len(command) < 2 or command[0] not in ("./scripts/workflow.sh", "scripts/workflow.sh"):
+    mode = workflow_mode(spec)
+    if not mode:
         return
-    mode = command[1]
-    if mode not in ("gateway", "gui"):
-        return
+    command = spec["command"]
     root = spec["cwd"]
     launcher = root / "scripts/workflow.sh"
     if not launcher.is_file():

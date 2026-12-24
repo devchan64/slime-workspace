@@ -1,7 +1,9 @@
 """Local development profiles and Compose service controls."""
 from http.client import HTTPConnection, HTTPException
 from hashlib import sha256
+import json
 import subprocess
+import time
 from typing import NamedTuple
 
 
@@ -87,6 +89,32 @@ def blocked(action, state, spec):
     return ""
 
 
+def log_identity(spec, setup=False):
+    # Keep command arguments (which may contain credentials) out of metadata.
+    keys = ["command", "compose", "project", "container", "restart"]
+    if setup:
+        keys.append("setup")
+    source = [str(spec["cwd"])] + [spec.get(key) for key in keys]
+    return sha256(json.dumps(source).encode()).hexdigest()
+
+
+def matches_log(path, identity):
+    try:
+        return path.with_suffix(".log.source").read_text() == identity
+    except FileNotFoundError:
+        return False
+
+
+def open_log(path, spec, setup=False):
+    identity = log_identity(spec, setup)
+    if not matches_log(path, identity):
+        # Rename before opening so a still-running writer keeps its old inode.
+        if path.exists():
+            path.rename(path.with_name(f"{path.name}.previous-{time.time_ns()}"))
+        path.with_suffix(".log.source").write_text(identity)
+    return path.open("ab")
+
+
 def operate(name, spec, action, expected, logs, current):
     state = current()
     if state != expected:
@@ -96,7 +124,7 @@ def operate(name, spec, action, expected, logs, current):
         raise ValueError(reason)
     verb = {"s":"start", "x":"stop", "r":"restart"}[action]
     command = spec["create"] if state.phase == "ABSENT" else compose(spec, verb)
-    with (logs / (name + ".log")).open("ab") as log:
+    with open_log(logs / (name + ".log"), spec) as log:
         subprocess.run(command, cwd=spec["cwd"], stdout=log, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=120, check=True)
     after = current()

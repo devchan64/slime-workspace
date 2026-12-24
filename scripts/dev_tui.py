@@ -338,7 +338,7 @@ def perform(name, spec, action, expected, logs, target=None):
         raise ValueError("상태 변경됨. 다시 선택하세요")
     if action == "x" and not owners and opened:
         return stop_external(spec, target)
-    with (logs / (name + ".log")).open("ab") as log:
+    with infra.open_log(logs / (name + ".log"), spec) as log:
         io = dict(cwd=spec["cwd"], stdin=subprocess.DEVNULL, stdout=log,
                   stderr=subprocess.STDOUT, start_new_session=True)
         if action == "r" and spec.get("restart"):
@@ -416,7 +416,7 @@ def help_lines(name, spec, width):
         "  감시  " + shlex.join([spec["watch"], *spec.get("flags", [])]),
         "  시작  " + shlex.join(spec["command"]),
         "  재시작  " + restart,
-        f"  로그  tail -f .dev-tui/{name}.log",
+        f"  로그  tail -F .dev-tui/{name}.log",
         "  설정  dev.local.yaml 수정 후 TUI 다시 열기",
     ]
     if spec.get("restart"):
@@ -451,7 +451,8 @@ def run_setup(logs, name, spec, target):
             raise ValueError("에셋 API와 실행기를 먼저 종료하세요.")
         command = spec["setup"]
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
-    with (logs / filename).open("ab") as log:
+    path = logs / filename
+    with (path.open("ab") if target == "w" else infra.open_log(path, spec, setup=True)) as log:
         log.write(f"\n{time.ctime()}  {shlex.join(command)}\n".encode())
         log.flush()
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -473,6 +474,24 @@ def setup_lines(root, repositories, name, spec):
     if spec.get("profile") == "assets":
         yield "   최초 설치는 slime-assets에서 ./scripts/asset.sh dev install"
     yield "   의존성 또는 DB가 변경될 수 있습니다. 관련 서비스를 종료하세요."
+
+
+def log_view(path, spec, tab, history):
+    if tab == 2:
+        return path.name, log_tail(path), 0
+    previous = sorted(path.parent.glob(path.name + ".previous-*"), reverse=True)
+    current = infra.matches_log(path, infra.log_identity(spec, setup=tab == 1))
+    if not current and path.exists():
+        previous.insert(0, path)
+    count = len(previous)
+    if 0 < history <= count:
+        old = previous[history - 1]
+        return f"이전 {history}/{count} {path.name}", log_tail(old), count
+    label = f"현재 {spec['cwd'].name} / {path.name}"
+    rows = log_tail(path) if current else ["현재 경로에서 기록된 로그가 없습니다."]
+    if count and not current:
+        rows.append(f"p 이전 로그 보기 ({count}개)")
+    return label, rows, count
 
 
 def log_tail(path):
@@ -641,18 +660,19 @@ def console(screen, services, logs, repositories=()):
                 elif panel == "로그":
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
                     if time.monotonic() >= log_refresh or log_width != width:
-                        lines_cache = list(wrap_rows(log_tail(logs / filename), width - 1))
+                        log_label, rows, archives = log_view(logs / filename, spec, tab, history)
+                        lines_cache = list(wrap_rows(rows, width - 1))
                         log_width = width
                         log_refresh = time.monotonic() + 1
                     lines = lines_cache
-                    footer = " Tab 전환  End 최신  Esc 닫기  ↑↓"
+                    footer = (" p 이전/현재 " if archives else "") + " Tab 전환  End 최신  Esc 닫기"
                     if follow:
                         offset = max(0, len(lines) - size)
                 else:
                     lines = list(help_lines(name, spec, width - 1))
                 limit = max(0, len(lines) - size)
                 offset = min(offset, limit)
-                label = filename if panel == "로그" else name
+                label = log_label if panel == "로그" else name
                 line(0, f" {panel}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
                 for y, row in enumerate(lines[offset:offset + size], 2):
                     style = 0
@@ -671,7 +691,11 @@ def console(screen, services, logs, repositories=()):
                 elif key in (27, ord("q"), ord("?"), ord("h")):
                     panel = None
                 elif panel == "로그" and key == 9:
+                    history = 0
                     tab = (tab + 1) % 3
+                    follow, log_refresh = True, 0
+                elif panel == "로그" and key == ord("p"):
+                    history = (history + 1) % (archives + 1)
                     follow, log_refresh = True, 0
                 elif key in (curses.KEY_DOWN, ord("j"), curses.KEY_NPAGE, curses.KEY_END):
                     offset = limit if key == curses.KEY_END else min(limit, offset + (size if key == curses.KEY_NPAGE else 1))
@@ -774,7 +798,7 @@ def console(screen, services, logs, repositories=()):
                 continue
             if char in ("?", "h", "l") or (char == "u" and not job):
                 panel = {"u": "Setup", "l": "로그"}.get(char, "도움말")
-                offset = tab = log_refresh = 0
+                offset = tab = history = log_refresh = 0
                 follow = True
                 continue
             if char == "q" and not job:

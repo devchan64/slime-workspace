@@ -314,6 +314,38 @@ with socket.socket() as sock:
         self.assertTrue(any("복제  slime-demo" in row for row in rows))
         self.assertTrue(any("test Setup 실행?" in row for row in rows))
 
+    def test_log_source_changes_preserve_history(self):
+        path = self.logs / "test.log"
+        path.write_text("legacy")
+        view = lambda spec, index: dev.log_view(path, spec, 0, index)[1]
+        self.assertNotIn("legacy", view(self.spec, 0))
+        self.assertEqual(view(self.spec, 1), ["legacy"])
+        with dev.infra.open_log(path, self.spec) as first:
+            first.write(b"one\n")
+            first.flush()
+            with dev.infra.open_log(path, self.spec) as second:
+                second.write(b"two\n")
+            changed = dict(self.spec, cwd=self.logs.parent / "new")
+            self.assertNotIn("one", view(changed, 0))
+            with dev.infra.open_log(path, changed) as third:
+                third.write(b"new")
+            first.write(b"late")
+        self.assertEqual(view(changed, 0), ["new"])
+        self.assertEqual(view(changed, 1), ["one", "two", "late"])
+        self.assertEqual(view(changed, 2), ["legacy"])
+        self.assertNotIn("new", view(dict(changed, command=["other"]), 0))
+
+    def test_setup_command_change_only_splits_setup(self):
+        spec = dict(self.spec, setup=["old"])
+        changed = dict(spec, setup=["new"])
+        for tab, filename in enumerate(["test.log", "test.service-setup.log"]):
+            path = self.logs / filename
+            with dev.infra.open_log(path, spec, setup=bool(tab)) as stream:
+                stream.write(b"old")
+            _, rows, count = dev.log_view(path, changed, tab, 0)
+            self.assertEqual(count, tab)
+            self.assertEqual("old" in rows, not tab)
+
     def test_compact_log_panel(self):
         from unittest.mock import Mock, patch
         (self.logs / "test.log").write_text("\x1b[31m실행 기록\x1b[0m")
@@ -321,7 +353,7 @@ with socket.socket() as sock:
         (self.logs / "workspace.setup.log").write_text("저장소 기록")
         screen = Mock()
         screen.getmaxyx.return_value = (10, 36)
-        screen.getch.side_effect = map(ord, "lsyrx\t\tqq")
+        screen.getch.side_effect = map(ord, "lsyrxp\tp\tqq")
         with patch.object(dev, "perform") as perform:
             dev.console(screen, self.services, self.logs)
             perform.assert_not_called()

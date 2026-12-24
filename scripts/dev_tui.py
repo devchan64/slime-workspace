@@ -13,7 +13,7 @@ import sys
 import time
 import unicodedata
 from itertools import chain
-from threading import Thread
+from threading import Event, Thread
 from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor
 
@@ -432,6 +432,10 @@ def help_lines(name, spec, width):
         restart = shlex.join(infra.compose(spec, "restart"))
     entries = [
         "조작",
+        "  m 선택 전환  g 현재 그룹 선택  A 전체 선택  C 해제",
+        "  S 시작 계획  X 종료 계획  미선택 시 현재 서비스 기준",
+        "  y 계획 실행  c 중단 요청  b 진행 기록  t 이전 대상 다시 계획",
+        "  STEP 전체 시작 단계  * 일괄 선택  Space 새로고침",
         "  i 생성 순서 · 선행 조건 · 연결 서비스 · 차단 사유",
         "  l 로그 보기    Tab 로그 전환    End 최신 로그 따라가기",
         "  PgUp/PgDn 페이지 이동    Esc 또는 q 목록 복귀",
@@ -687,6 +691,105 @@ def confirmed_action(services, name, action, expected, logs, target, warning):
     return perform(name, spec, action, expected, logs, target)
 
 
+class BatchItem(NamedTuple):
+    step: int
+    name: str
+    change: bool
+    expected: object
+
+
+def batch_plan(services, states, targets=None, *, stop=False):
+    steps = infra.batch_steps(services, targets, stop=stop)
+    selected = set(chain.from_iterable(steps))
+    if not selected:
+        raise ValueError("서비스를 선택하세요.")
+    plan = []
+    ports = {}
+    for index, step in enumerate(steps, 1):
+        for name in step:
+            spec, state = services[name], states[name]
+            port = spec["port"]
+            if port and ports.setdefault(port, name) != name:
+                raise ValueError(f"{ports[port]} · {name} 포트 {port} 중복")
+            container = isinstance(state, infra.Container)
+            active = infra.active(state)
+            if stop:
+                if container and state.phase not in ("ABSENT", "EXITED", "CREATED", "RUNNING"):
+                    raise ValueError(f"{name} · {state.phase} 상태 확인 필요")
+                if active:
+                    users = [k for k in infra.dependents(name, services)
+                             if k not in selected and infra.active(states[k])]
+                    if users:
+                        raise ValueError(f"{name} 보호 · 사용 중 " + ", ".join(users))
+                    if not container and len(state[1]) != 1:
+                        raise ValueError(f"{name} 외부 또는 소유권 불명 · 개별 종료 필요")
+                change = active
+            else:
+                if not container and state[2] and not (state[0] or state[1]):
+                    raise ValueError(f"{name} 포트 {port} 사용 중 · 외부 프로세스 확인")
+                change = not active
+                if change and infra.needs_setup(spec):
+                    raise ValueError(f"{name} Setup 필요 · u → d → y")
+            if change:
+                reason = unavailable("x" if stop else "s", state, spec)
+                if reason:
+                    raise ValueError(f"{name} · {reason}")
+            plan.append(BatchItem(index, name, change, state))
+    return tuple(plan)
+
+
+def batch_lines(plan, services, stop):
+    for item in plan:
+        spec = services[item.name]
+        action = ("종료" if stop else "시작") if item.change else ("이미 정지" if stop else "유지·준비 확인")
+        if item.change and spec.get("profile") == "assets":
+            action += " · 종료 발행" if stop else " · 원장 동기화"
+        deps = ", ".join(spec.get("requires", []))
+        yield f"{item.step:2}  {item.name:12} {action}" + (f"  필수 {deps}" if deps else "")
+
+
+def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
+    """Apply only the previewed changes. Never restart or roll back a service."""
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("일괄 작업 취소")
+
+    check_cancel()
+    names = [item.name for item in plan]
+    current = batch_plan(services, snapshot(services), names, stop=stop)
+    if current != plan:
+        raise ValueError("서비스 상태 변경 · 계획을 다시 확인하세요.")
+    for index, item in enumerate(plan, 1):
+        check_cancel()
+        name = item.name
+        spec = services[name]
+        prefix = f"[{index}/{len(plan)}] {name}"
+        try:
+            if item.change:
+                report(prefix + (" 종료 중" if stop else " 시작 중"))
+                check_cancel()
+                confirmed_action(services, name, "x" if stop else "s", item.expected, logs, None, "")
+            if stop:
+                after = snapshot({name: spec})[name]
+                if isinstance(after, infra.Container) and after.phase not in ("EXITED", "ABSENT", "CREATED"):
+                    raise ValueError(f"종료 확인 실패 · {after.phase}")
+                if infra.active(after):
+                    raise ValueError("종료되지 않았습니다. 로그를 확인하세요.")
+                detail = "종료 확인"
+            else:
+                report(prefix + " 준비 대기")
+                detail = wait_ready(name, spec, cancel=cancel)
+            report(prefix + " " + detail)
+            check_cancel()
+        except InterruptedError:
+            raise
+        except subprocess.SubprocessError:
+            raise ValueError(f"{prefix} 명령 실패 · 로그 확인 필요") from None
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{prefix} · {error}") from error
+    return "완료"
+
+
 def console(screen, services, logs, repositories=()):
     colors = palette()
     message_style = 0
@@ -698,6 +801,11 @@ def console(screen, services, logs, repositories=()):
     names = list(services)
     selection = (names[0], None)
     folded = set(names)
+    stages = {key: step for step, keys in enumerate(infra.batch_steps(services), 1) for key in keys}
+    marked = set()
+    batch_request = cancel = None
+    progress = []
+    plan = ()
     pending = job = None
     panel = None
     offset = tab = 0
@@ -709,6 +817,20 @@ def console(screen, services, logs, repositories=()):
     message = ""
     refresh = 0
     actions = {"s": "시작", "r": "재시작", "x": "종료"}
+
+    def open_plan(keys, stop):
+        nonlocal panel, offset, plan, preview, batch_request, progress
+        progress = []
+        batch_request = tuple(keys), stop
+        panel, offset = "일괄 계획", 0
+        try:
+            plan = batch_plan(services, snapshot(services), batch_request[0], stop=stop)
+            preview = [f"대상 {len(plan)}개 · 변경 {sum(row.change for row in plan)}개",
+                       *batch_lines(plan, services, stop)]
+        except (ValueError, OSError) as error:
+            plan, preview = (), [f"실행 차단 · {error}"]
+
+    preview = []
     with ThreadPoolExecutor(1) as pool:
         while True:
             if job and job.done():
@@ -719,6 +841,9 @@ def console(screen, services, logs, repositories=()):
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     message_style = colors["error"]
                     message = f"{job_label}  {error}"
+                if cancel is not None:
+                    progress.append(message)
+                    cancel = None
                 job = None
                 refresh = 0
             if time.monotonic() >= refresh:
@@ -750,14 +875,25 @@ def console(screen, services, logs, repositories=()):
             if height < 10 or width < 36:
                 line(0, "최소 36열 × 10행 필요")
                 line(1, "q 닫기")
-                if screen.getch() == ord("q") and not job:
+                key = screen.getch()
+                if key == ord("c") and cancel is not None:
+                    cancel.set()
+                if key == ord("q") and not job:
                     return
                 continue
 
             if panel:
                 size = height - 3
                 footer = " Esc/q 닫기  ↑↓ 이동  PgUp/PgDn 페이지"
-                if panel == "Setup":
+                if panel == "일괄 계획":
+                    lines = list(wrap_rows(preview, width - 1))
+                    footer = " y 실행  Esc 취소  ↑↓ 이동" if plan else " t 다시 검사  Esc 닫기"
+                elif panel == "일괄 진행":
+                    lines = list(wrap_rows(progress, width - 1))
+                    footer = " c 중단 요청  Esc 목록" if job else " t 다시 계획  Esc 목록"
+                    if follow:
+                        offset = max(0, len(lines) - size)
+                elif panel == "Setup":
                     entries = chain(dependency_lines(name, services, states, health),
                                     setup_lines(logs.parent, repositories, name, spec))
                     lines = list(wrap_rows(entries, width - 1))
@@ -780,17 +916,34 @@ def console(screen, services, logs, repositories=()):
                 limit = max(0, len(lines) - size)
                 offset = min(offset, limit)
                 label = log_label if panel == "로그" else name
+                if panel.startswith("일괄"):
+                    label = "종료" if batch_request[1] else "시작"
                 line(0, f" {panel}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
                 for y, row in enumerate(lines[offset:offset + size], 2):
                     style = 0
-                    if panel == "로그" and re.search(r"\b(error|failed|fatal|exception)\b|실패|오류", row, re.I):
+                    if panel.startswith("일괄") and ("실패" in row or "차단" in row or "초과" in row):
+                        style = colors["error"] | curses.A_BOLD
+                    elif panel == "로그" and re.search(r"\b(error|failed|fatal|exception)\b|실패|오류", row, re.I):
                         style = colors["error"] | curses.A_BOLD
                     elif panel == "로그" and re.search(r"\b(warn|warning)\b|경고", row, re.I):
                         style = colors["warning"]
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = screen.getch()
-                if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
+                if panel == "일괄 계획" and key == ord("y") and plan and not job:
+                    cancel = Event()
+                    progress = []
+                    job_label = "일괄 종료" if batch_request[1] else "일괄 시작"
+                    started = time.monotonic()
+                    job = pool.submit(run_batch, services, logs, plan, stop=batch_request[1],
+                                      report=progress.append, cancel=cancel)
+                    panel, follow, offset = "일괄 진행", True, 0
+                elif panel.startswith("일괄") and key == ord("t") and not job:
+                    open_plan(*batch_request)
+                elif key == ord("c") and cancel is not None:
+                    cancel.set()
+                    progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
+                elif panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
                                           or (key == ord("a") and spec.get("auth_setup"))):
                     if key in (ord("d"), ord("a")):
                         reason, _ = infra.dependency_notice(name, chr(key), services, states, health)
@@ -826,6 +979,8 @@ def console(screen, services, logs, repositories=()):
             providers = [k for k in names if services[k].get("profile") == "local-cognito"]
             healthy += sum(health.get(k) == "READY" for k in providers)
             title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
+            if marked:
+                title = f" 선택 {len(marked)}  " + title
             if width >= 56:
                 title += f"    {updated}  ·  2s"
             line(0, title, curses.A_BOLD | colors["title"])
@@ -833,6 +988,10 @@ def console(screen, services, logs, repositories=()):
             header = "    GROUP   SERVICE      PORT  MODE   TCP   OWN  HEALTH     PID"
             if width < 74:
                 header = "   SERVICE      PORT  MODE   TCP   HEALTH" if width >= 46 else "   SERVICE      PORT  MODE   TCP"
+            if width >= 80:
+                header = "STEP " + header
+            if width >= 100:
+                header = header.ljust(82) + "REQUIRES"
             line(1, header, colors["title"])
             rows = max(1, height - 9)
             start = max(0, min(index - rows // 2, len(tree) - rows))
@@ -856,6 +1015,13 @@ def console(screen, services, logs, repositories=()):
                         if width >= 46:
                             text += f"  {badge}"
                     tone = "warning" if key in health and health[key] != "READY" else status_tone(states[key], services[key])
+                if not child and key in marked:
+                    text = "*" + text[1:]
+                if width >= 80:
+                    text = ("     " if child else f" {stages[key]:2}  ") + text
+                if width >= 100 and not child:
+                    text += " " * max(1, 82 - sum(map(cell_width, text)))
+                    text += ",".join(services[key].get("requires", [])) or "-"
                 style = colors[tone] if tone else 0
                 if i == index:
                     text += " " * max(0, width - 1 - sum(map(cell_width, text)))
@@ -896,9 +1062,11 @@ def console(screen, services, logs, repositories=()):
                     elif not infra.active(states[name]):
                         reason, _ = infra.dependency_notice(name, "s", services, states, health)
                         hint = reason or hint + "  ·  s → y 시작"
-                line(height - 4, " i 의존성  " + hint, colors["title"])
+                line(height - 4, f" i 전체 {stages[name]}단계 · " + hint, colors["title"])
             if job:
                 message = f"{job_label} 진행 중  {int(time.monotonic() - started)}초   l 로그"
+            if cancel is not None and progress:
+                message = progress[-1]
             style = colors["warning"] if pending else colors["title"] if job else message_style
             line(height - 3, message or " ↑↓ 선택   ←→ 접기·펼치기   Enter 전환", curses.A_BOLD | (style if message else 0))
             if pending:
@@ -916,8 +1084,14 @@ def console(screen, services, logs, repositories=()):
                 line(height - 2, prompt, curses.A_REVERSE | colors["warning"])
             elif not job:
                 line(height - 2, " x 개별 종료   ← 서비스로" if selected else " s 시작  r 재시작  x 종료  u Setup")
+            if cancel is not None:
+                line(height - 2, " b 진행 보기  c 중단 요청")
             footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
-            line(height - 1, footer + ("  Space 새로고침" if wide else ""), curses.A_REVERSE | colors["title"])
+            if not job:
+                footer = " S 시작계획 X 종료계획 m 선택 ? 도움말 q 닫기" if wide else " S 시작 X 종료 m 선택 ? 도움말"
+                if width >= 74:
+                    footer += "  g 그룹 A 전체 l 로그"
+            line(height - 1, footer, curses.A_REVERSE | colors["title"])
             key = screen.getch()
             if key in (-1, curses.KEY_RESIZE):
                 continue
@@ -940,6 +1114,28 @@ def console(screen, services, logs, repositories=()):
                     else:
                         job = pool.submit(confirmed_action, services, name, action, expected, logs, target, warning)
                         message = f"{job_label} 중"
+                continue
+            if char == "c" and cancel is not None:
+                cancel.set()
+                progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
+                continue
+            if char == "b" and progress:
+                panel, follow, offset = "일괄 진행", True, 0
+                continue
+            if not job and char in ("m", "g", "A", "C", "S", "X", "t"):
+                if char == "t":
+                    if batch_request:
+                        open_plan(*batch_request)
+                elif selected:
+                    message = "상위 서비스에서 일괄 작업을 선택하세요."
+                elif char in ("S", "X"):
+                    open_plan(marked or [name], char == "X")
+                elif char == "m":
+                    marked.symmetric_difference_update([name])
+                elif char == "g":
+                    marked = {k for k in names if services[k]["group"] == spec["group"]}
+                else:
+                    marked = set(names) if char == "A" else set()
                 continue
             if char in ("?", "h", "l", "i") or (char == "u" and not job):
                 panel = {"u": "Setup", "l": "로그", "i": "의존성"}.get(char, "도움말")

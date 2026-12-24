@@ -687,3 +687,168 @@ with socket.socket() as sock:
             dev.os.environ["NO_COLOR"] = "1"
             self.assertEqual(dev.status_text(active, self.spec), dev.describe(active))
             self.assertFalse(any(dev.palette().values()))
+
+
+class BatchTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.logs = self.root / ".dev-tui"
+        self.logs.mkdir()
+        self.services = {}
+        for port, name in enumerate(("store", "web"), 45501):
+            self.services[name] = dict(cwd=self.root, watch=name, port=port,
+                                       group="SERVER", healthcheck="tcp", timeout=3)
+        self.services["web"]["requires"] = ["store"]
+        self.off = (set(), set(), False)
+        self.on = ({41}, {41}, True)
+        self.states = dict.fromkeys(self.services, self.off)
+
+    def test_live_start_reuse_and_reverse_stop(self):
+        import socket
+        config = {}
+        for name in self.services:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            script = name + ".py"
+            (self.root / script).write_text(
+                "import socket,sys\ns=socket.socket()\ns.bind(('127.0.0.1',int(sys.argv[1])))\n"
+                "s.listen()\nwhile True: s.accept()[0].close()\n")
+            config[name] = dict(cwd=".", command=[sys.executable, script, str(port)],
+                                port=port, watch=script, timeout=5)
+        config["web"]["requires"] = ["store"]
+        (self.root / "dev.local.yaml").write_text(yaml.safe_dump(dict(services=config)))
+        services = dev.load(self.root)
+        events = []
+        def run(targets, stop=False):
+            plan = dev.batch_plan(services, dev.snapshot(services), targets, stop=stop)
+            dev.run_batch(services, self.logs, plan, stop=stop, report=events.append)
+            return [item.name for item in plan if item.change]
+        try:
+            self.assertEqual(run(["web"]), ["store", "web"])
+            self.assertLess(events.index("[1/2] store OPEN"), events.index("[2/2] web 시작 중"))
+            before = dev.snapshot(services)
+            self.assertEqual(run(["web"]), [])
+            self.assertEqual(dev.snapshot(services), before)
+            self.assertEqual(run(["web", "store"], True), ["web", "store"])
+            self.assertEqual(dev.snapshot(services), self.states)
+        finally:
+            for name in ("web", "store"):
+                state = dev.snapshot(services)[name]
+                if state[1]:
+                    dev.perform(name, services[name], "x", state, self.logs)
+
+    def test_shared_dependency_and_external_protection(self):
+        self.states.update(store=self.on, web=self.on)
+        with self.assertRaisesRegex(ValueError, "보호"):
+            dev.batch_plan(self.services, self.states, ["store"], stop=True)
+        plan = dev.batch_plan(self.services, self.states, ["web"], stop=True)
+        self.assertEqual([item.name for item in plan], ["web"])
+        self.states["web"] = ({12}, set(), True)
+        with self.assertRaisesRegex(ValueError, "외부"):
+            dev.batch_plan(self.services, self.states, stop=True)
+
+    def test_port_conflict_and_setup_block_preflight(self):
+        from unittest.mock import patch
+        self.states["web"] = (set(), set(), True)
+        with self.assertRaisesRegex(ValueError, "포트"):
+            dev.batch_plan(self.services, self.states)
+        self.states["web"] = self.off
+        with patch.object(dev.infra, "needs_setup", side_effect=[False, True]):
+            with self.assertRaisesRegex(ValueError, "web Setup"):
+                dev.batch_plan(self.services, self.states)
+        self.services["web"]["port"] = self.services["store"]["port"]
+        with self.assertRaisesRegex(ValueError, "중복"):
+            dev.batch_plan(self.services, self.states)
+
+    def test_timeout_retry_cancel_and_changed_preview(self):
+        from unittest.mock import patch
+        plan = dev.batch_plan(self.services, self.states)
+        cancel = dev.Event()
+        with patch.object(dev, "snapshot", return_value=self.states), \
+             patch.object(dev, "confirmed_action") as action, patch.object(dev, "wait_ready") as wait:
+            def run():
+                dev.run_batch(self.services, self.logs, plan, report=lambda text: None, cancel=cancel)
+            wait.side_effect = TimeoutError("준비 시간 초과")
+            with self.assertRaisesRegex(ValueError, "store.*초과"):
+                run()
+            self.assertEqual(action.call_count, 1)
+            self.states["store"] = self.on
+            with self.assertRaisesRegex(ValueError, "상태 변경"):
+                run()
+            plan = dev.batch_plan(self.services, self.states)
+            wait.side_effect = lambda *a, **kw: cancel.set() or "OPEN"
+            with self.assertRaises(InterruptedError):
+                run()
+            self.assertEqual(action.call_count, 1)
+            cancel.clear()
+            wait.side_effect = None
+            wait.return_value = "OPEN"
+            run()
+            self.assertEqual(action.call_count, 2)
+            self.assertEqual(action.call_args.args[1:3], ("web", "s"))
+
+    def test_tui_plan_selection_and_cancel(self):
+        from unittest.mock import Mock, patch
+        services = dev.load(self.root)
+        states = {k: dev.infra.Container("", "EXITED", False, "-") if "container" in v
+                  else self.off for k,v in services.items()}
+        screen = Mock()
+        screen.getmaxyx.return_value = (30, 100)
+        screen.getch.side_effect = map(ord, "mCgmASqXqtqq")
+        with patch.object(dev, "inspect_services", return_value=(states, {}, {})), \
+             patch.object(dev, "snapshot", return_value=states), \
+             patch.object(dev.infra, "needs_setup", return_value=False), \
+             patch.object(dev, "perform") as perform:
+            dev.console(screen, services, self.logs)
+            perform.assert_not_called()
+        rows = [call.args[2] for call in screen.addnstr.call_args_list]
+        self.assertTrue(any("일괄 계획  /  시작" in row for row in rows))
+        self.assertTrue(any("일괄 계획  /  종료" in row for row in rows))
+
+    def test_tui_confirm_and_finish(self):
+        from unittest.mock import Mock, patch
+        import time
+        services = dev.load(self.root)
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 105)
+        keys = iter("ASy")
+        rows = []
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.append(text)
+        deadline = time.monotonic() + 4
+
+        def read_key():
+            if time.monotonic() > deadline:
+                self.fail("일괄 진행 화면에서 완료 결과가 표시되지 않았습니다.")
+            key = next(keys, None)
+            if key:
+                return ord(key)
+            if any("일괄 시작  완료" in row for row in rows):
+                return ord("q")
+            time.sleep(.01)
+            return -1
+
+        screen.getch.side_effect = read_key
+        states = dict.fromkeys(services, self.off)
+        with patch.object(dev, "inspect_services", return_value=(states, {}, {})), \
+             patch.object(dev, "snapshot", return_value=states), \
+             patch.object(dev, "confirmed_action") as action, \
+             patch.object(dev, "wait_ready", return_value="READY"):
+            dev.console(screen, services, self.logs)
+        self.assertEqual(action.call_count, len(services))
+        self.assertTrue(any("일괄 진행" in row for row in rows))
+        self.assertTrue(any("REQUIRES" in row for row in rows))
+
+    def test_shared_container_rechecked_before_stop(self):
+        from unittest.mock import patch
+        self.services["store"]["container"] = "db"
+        self.states["store"] = dev.infra.Container("example", "RUNNING", True, "HEALTHY")
+        plan = dev.batch_plan(self.services, self.states, ["store"], stop=True)
+        changed = dict(self.states, web=self.on)
+        with patch.object(dev, "snapshot", side_effect=[self.states, changed]), \
+             patch.object(dev, "perform") as perform:
+            with self.assertRaisesRegex(ValueError, "연결 서비스"):
+                dev.run_batch(self.services, self.logs, plan, stop=True, report=lambda text: None)
+            perform.assert_not_called()

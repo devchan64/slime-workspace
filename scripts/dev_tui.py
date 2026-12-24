@@ -50,12 +50,9 @@ def load(root):
             spec.update(group="INFRA", command=spec.get("create") or infra.compose(spec, "start"),
                         watch=spec["container"])
         spec.setdefault("group", {"frontend":"CLIENT","gateway":"TOOL","gui":"TOOL"}.get(name,"SERVER"))
-        if not isinstance(spec.get("requires", []), list) or any(
-                dep == name or dep not in services for dep in spec.get("requires", [])):
-            raise ValueError(f"{name} 서비스 의존성을 확인하세요.")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
             raise ValueError("서비스 이름 오류")
-        for key in ("command", "flags", "restart", "setup"):
+        for key in ("command", "flags", "restart", "setup", "auth_setup"):
             values = spec.get(key, [])
             if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
                 raise ValueError(f"{name}.{key} 명령 배열 오류")
@@ -63,17 +60,22 @@ def load(root):
         valid_port = (profile == "game-worker" and port is None) or (type(port) is int and 0 < port < 65536)
         if not spec["command"] or not spec["watch"] or not valid_port:
             raise ValueError(name)
+        infra.configure_probe(name, spec)
         spec["cwd"] = (root / spec["cwd"]).resolve()
         if not spec["cwd"].is_relative_to(root):
             raise ValueError("작업공간 밖 경로")
         spec["pidfile"] = root / ".dev-tui" / (name + ".pid")
         spec["tag"] = f"{root}/{name}"
+    infra.batch_steps(services)  # Validate the full graph before enabling controls.
     return services
 
 
 def matches(spec, argv):
     # Match the interpreter's script, including node_modules/.bin/vite.
     script = spec["watch"]
+    # Keep the previous API controllable until the first switch to the local adapter.
+    if script == "local_cognito.bridge:create_api" and "app.postgres_game_api:create_game_api" in argv[:6]:
+        script = "app.postgres_game_api:create_game_api"
     return any(arg == script or arg.endswith("/" + script) for arg in argv[:6]) and all(
         flag in argv for flag in spec.get("flags", [])
     )
@@ -127,11 +129,48 @@ def snapshot(services):
     return {name:result[name] for name in services}
 
 
+def wait_ready(name, spec, *, cancel=None):
+    """Wait on one batch member without starting, stopping or restarting it."""
+    deadline = time.monotonic() + spec["timeout"]
+    previous = None
+    detail = "상태 확인 전"
+    while time.monotonic() < deadline:
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError(f"{name} 준비 대기 취소")
+        state = snapshot({name: spec})[name]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        result = infra.probe(spec, state, http_timeout=min(.35, remaining))
+        detail = result.detail
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError(f"{name} 준비 대기 취소")
+        if isinstance(state, infra.Container) and state.phase in (
+                "ERROR", "MULTI", "BUSY", "OTHER", "EXITED", "DEAD"):
+            raise ValueError(f"{name} 준비 실패 · {detail}")
+        if result.ready:
+            # A portless worker must survive at least two consecutive polls.
+            if spec["healthcheck"] != "process" or previous == state[0]:
+                if time.monotonic() <= deadline:
+                    return detail
+                break
+            detail = "worker PID 안정화 대기"
+        previous = frozenset(state[0]) if result.ready else None
+        delay = min(.5, deadline - time.monotonic())
+        if delay <= 0:
+            break
+        if cancel is None:
+            time.sleep(delay)
+        elif cancel.wait(delay):
+            raise InterruptedError(f"{name} 준비 대기 취소")
+    raise TimeoutError(f"{name} 준비 대기 {spec['timeout']}초 초과 · {detail}")
+
+
 def inspect_services(services):
     states = snapshot(services)
     targets = listeners(s["port"] for k,s in services.items() if "container" not in s and states[k][2])
-    health = {k: infra.readiness(s["port"]) for k,s in services.items()
-              if s.get("profile") == "game-api" and states[k][2]}
+    health = {k: infra.probe(s, states[k]).detail for k, s in services.items()
+              if (s["healthcheck"].startswith("/") or s["healthcheck"] in ("game-login", "cognito-login")) and states[k][2]}
     for k, spec in services.items():
         if not infra.active(states[k]) and infra.needs_setup(spec):
             health[k] = "SETUP"
@@ -458,7 +497,7 @@ def run_setup(logs, name, spec, target):
     else:
         if spec.get("profile") == "assets" and any(snapshot({name: spec})[name]):
             raise ValueError("에셋 API와 실행기를 먼저 종료하세요.")
-        command = spec["setup"]
+        command = spec["auth_setup" if target == "a" else "setup"]
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
     path = logs / filename
     with (path.open("ab") if target == "w" else infra.open_log(path, spec, setup=True)) as log:
@@ -471,25 +510,44 @@ def run_setup(logs, name, spec, target):
     return f"{outcome}  .dev-tui/{filename}"
 
 
-def dependency_lines(name, services, states):
+def dependency_lines(name, services, states, health=None):
+    health = health or {}
     spec = services[name]
     deps = spec.get("requires", [])
     users = infra.dependents(name, services)
     yield "선행 조건  " + (" · ".join(
-        f"{k} {infra.dependency_status(states[k])}" for k in deps) or "없음")
+        f"{k} {health.get(k, infra.dependency_status(states[k]))}" for k in deps) or "없음")
     if "container" in spec:
         yield infra.next_step(name, services, states)
+    check = spec["healthcheck"]
+    if check == "game-login":
+        yield "인증  개발 서버 자체 계정 · MODE! 표시 시 frontend 재시작 필요"
+        yield "AUTH 오류 시 api 및 프록시 경로를 확인하세요."
+    if check == "cognito-login":
+        yield "개발용 Cognito · MODE!는 frontend 실행 모드 불일치"
+    if spec["watch"] == "local_cognito.bridge:create_api":
+        yield "AUTH MODE · api 종료 후 u → a → y로 인증만 준비"
+        yield "AUTH ERR · cognito 상태, 공개 키 일치 여부와 DB 설정 확인"
+    condition = {"cognito-login": "game-cognito + 인증 API", "game-login": "game-dev + 로그인 POST 경로", "docker": "RUNNING + TCP + HEALTHY", "tcp": "감시 프로세스 + TCP",
+                 "process": "동일 worker PID 2회 확인"}.get(check, f"감시 프로세스 + HTTP 200 {check}")
+    yield f"준비 검사  {condition} · 최대 {spec['timeout']}초"
+    if spec.get("after"):
+        yield "일괄 시작 순서  " + ", ".join(spec["after"]) + " 이후 (함께 선택 시)"
     if users:
         yield "연결 서비스  " + " · ".join(
-            f"{k} {infra.dependency_status(states[k])}" for k in users)
+            f"{k} {health.get(k, infra.dependency_status(states[k]))}" for k in users)
     game = ("game-db", "game-api", "game-worker")
     if spec.get("profile") in game:
         peers = {v.get("profile"): k for k, v in services.items()
                  if v.get("profile") in game}
         if all(k in peers for k in game):
             db, api, worker = (peers[k] for k in game)
-            yield f"첫 실행  1 {db} s → y (HEALTHY 확인)"
-            yield f"  2 공유 Setup 1회 (u → d → y) · {api} 또는 {worker}"
+            if services[api]["watch"] == "local_cognito.bridge:create_api":
+                yield f"첫 실행  1 {db} HEALTHY 및 cognito READY 확인"
+                yield f"         2 {api} Setup (u → d → y)"
+            else:
+                yield f"첫 실행  1 {db} s → y (HEALTHY 확인)"
+                yield f"  2 공유 Setup 1회 (u → d → y) · {api} 또는 {worker}"
             yield f"         3 {worker} s → y → 4 {api} s → y (READY 확인)"
             yield f"재설치 전 {api}와 {worker}를 모두 종료하세요."
     else:
@@ -500,12 +558,14 @@ def dependency_lines(name, services, states):
     for action, label in (("d", "Setup"), ("s", "시작"), ("x", "종료"), ("r", "재시작")):
         if action == "d" and not spec.get("setup"):
             continue
-        reason, warning = infra.dependency_notice(name, action, services, states)
+        reason, warning = infra.dependency_notice(name, action, services, states, health)
         if reason or warning:
             yield f"{label} " + ("차단 · " + reason if reason else "주의 · " + warning)
 
 
 def setup_lines(root, repositories, name, spec):
+    if spec.get("auth_setup"):
+        yield "a  기존 게임 DB에 개발 인증만 준비 · api 종료 필요"
     yield "w  워크스페이스 저장소 검사 및 누락분 복제"
     for repo in repositories:
         path = root / repo
@@ -622,7 +682,7 @@ def confirmed_action(services, name, action, expected, logs, target, warning):
     reason, current_warning = infra.dependency_notice(name, action, services, snapshot(services))
     if reason or warning != current_warning:
         raise ValueError(reason or "연결 서비스가 변경됐습니다. 다시 확인하세요.")
-    if action == "d":
+    if action in ("d", "a"):
         return run_setup(logs, name, spec, action)
     return perform(name, spec, action, expected, logs, target)
 
@@ -698,12 +758,12 @@ def console(screen, services, logs, repositories=()):
                 size = height - 3
                 footer = " Esc/q 닫기  ↑↓ 이동  PgUp/PgDn 페이지"
                 if panel == "Setup":
-                    entries = chain(dependency_lines(name, services, states),
+                    entries = chain(dependency_lines(name, services, states, health),
                                     setup_lines(logs.parent, repositories, name, spec))
                     lines = list(wrap_rows(entries, width - 1))
-                    footer = " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
+                    footer = (" a 인증  " if spec.get("auth_setup") else "") + " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
                 elif panel == "의존성":
-                    lines = list(wrap_rows(dependency_lines(name, services, states), width - 1))
+                    lines = list(wrap_rows(dependency_lines(name, services, states, health), width - 1))
                 elif panel == "로그":
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
                     if time.monotonic() >= log_refresh or log_width != width:
@@ -730,15 +790,16 @@ def console(screen, services, logs, repositories=()):
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = screen.getch()
-                if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))):
-                    if key == ord("d"):
-                        reason, _ = infra.dependency_notice(name, "d", services, states)
+                if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
+                                          or (key == ord("a") and spec.get("auth_setup"))):
+                    if key in (ord("d"), ord("a")):
+                        reason, _ = infra.dependency_notice(name, chr(key), services, states, health)
                         if reason:
                             message, panel, message_style = reason, None, colors["warning"]
                             continue
                     target = "워크스페이스" if key == ord("w") else name
                     pending = chr(key), None, None, ""
-                    message = f"{target} Setup 실행? [y/N]"
+                    message = "api 인증 DB 설정만 적용? [y/N]" if key == ord("a") else f"{target} Setup 실행? [y/N]"
                     panel = None
                 elif key in (27, ord("q"), ord("?"), ord("h")):
                     panel = None
@@ -757,11 +818,14 @@ def console(screen, services, logs, repositories=()):
                     follow = False
                 continue
 
-            watchdogs = [key for key in names if "container" not in services[key]]
+            watchdogs = [k for k in names if "container" not in services[k]
+                         and services[k].get("profile") != "local-cognito"]
             count = sum(bool(states[key][0]) for key in watchdogs)
             containers = [states[k] for k in names if "container" in services[k]]
-            healthy = sum(infra.ready(state) for state in containers)
-            title = f" SLIME  INFRA {healthy}/{len(containers)}  DEV {count}/{len(watchdogs)}"
+            healthy = sum(infra.container_ready(state) for state in containers)
+            providers = [k for k in names if services[k].get("profile") == "local-cognito"]
+            healthy += sum(health.get(k) == "READY" for k in providers)
+            title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
             if width >= 56:
                 title += f"    {updated}  ·  2s"
             line(0, title, curses.A_BOLD | colors["title"])
@@ -824,9 +888,13 @@ def console(screen, services, logs, repositories=()):
                 if "container" in spec:
                     hint = infra.next_step(name, services, states)
                 else:
-                    hint = next(dependency_lines(name, services, states))
-                    if not infra.active(states[name]):
-                        reason, _ = infra.dependency_notice(name, "s", services, states)
+                    hint = next(dependency_lines(name, services, states, health))
+                    if health.get(name) == "AUTH MODE":
+                        hint = "기존 API 실행 중 · api Setup과 재기동 필요"
+                    elif health.get(name) == "MODE!":
+                        hint = "Vite 모드 불일치 · frontend 재기동 필요"
+                    elif not infra.active(states[name]):
+                        reason, _ = infra.dependency_notice(name, "s", services, states, health)
                         hint = reason or hint + "  ·  s → y 시작"
                 line(height - 4, " i 의존성  " + hint, colors["title"])
             if job:
@@ -905,7 +973,7 @@ def console(screen, services, logs, repositories=()):
                         pending = char, states[name], selected, ""
                         message = f"PID {selected.pid} {selected.role} 개별 종료? [y/N]"
                     continue
-                reason, warning = infra.dependency_notice(name, char, services, states)
+                reason, warning = infra.dependency_notice(name, char, services, states, health)
                 message = reason or unavailable(char, states[name], spec, listener)
                 if message:
                     continue

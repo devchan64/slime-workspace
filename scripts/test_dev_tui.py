@@ -164,6 +164,209 @@ with socket.socket() as sock:
 """)
         return dev.load(root)
 
+    def test_batch_order_and_target_scope(self):
+        services = {
+            "client": {"requires": ["api"]},
+            "api": {"requires": ["db"], "after": ["worker"]},
+            "worker": {"requires": ["db"]},
+            "db": {},
+            "other": {},
+        }
+        plan = dev.infra.batch_steps
+        expected = (("db", "other"), ("worker",), ("api",), ("client",))
+        self.assertEqual(plan(services), expected)
+        self.assertEqual(plan(services, stop=True), expected[::-1])
+        self.assertEqual(plan(services, "client"), (("db",), ("api",), ("client",)))
+        self.assertEqual(plan(services, ["worker", "api"]), (("db",), ("worker",), ("api",)))
+        self.assertEqual(plan(services, ["worker", "api"], stop=True), (("api",), ("worker",)))
+        self.assertEqual(plan(services, []), ())
+        with self.assertRaisesRegex(ValueError, "missing"):
+            plan(services, ["missing"])
+
+    def test_invalid_batch_graph_rejected_on_load(self):
+        root = self.logs.parent
+        path = root / "dev.local.yaml"
+        for key in ("requires", "after"):
+            for deps, error in (("db", "목록"), ([{}], "목록"), (["missing"], "missing"),
+                                (["a"], "자기 자신"), (["b", "b"], "중복"), (["b"], "순환")):
+                with self.subTest(key=key, deps=deps):
+                    services = {"a": {"profile": "game-db", key: deps},
+                                "b": {"profile": "redis", "after": ["a"]}}
+                    path.write_text(yaml.safe_dump({"services": services}))
+                    with self.assertRaisesRegex(ValueError, error):
+                        dev.load(root)
+
+    def test_public_default_order(self):
+        root = self.logs.parent
+        (root / "dev.local.yaml").unlink()
+        self.assertEqual(dev.infra.batch_steps(dev.load(root)), (("frontend",),))
+        folder = root / "slime-server"
+        folder.mkdir()
+        (folder / "compose.dev-db.yaml").touch()
+        services = dev.load(root)
+        self.assertEqual(dev.infra.batch_steps(services),
+                         (("game-db",), ("worker",), ("api",), ("frontend",)))
+        self.assertEqual(dev.infra.batch_steps(services, "frontend"), (("frontend",),))
+        self.assertEqual(dev.infra.dependents("worker", services), [])
+        self.assertIn("worker", " ".join(dev.dependency_lines(
+            "api", services, dict.fromkeys(services, (set(), set(), False)))))
+
+    def test_local_cognito_profile_and_dependencies(self):
+        from unittest.mock import patch
+        root = self.logs.parent
+        (root / "dev.local.yaml").write_text("""services:
+  game-db: {profile: game-db}
+  cognito: {profile: local-cognito}
+  api:
+    profile: game-api
+    requires: [game-db, cognito]
+    auth_setup: [bash, auth-setup.sh]
+    watch: local_cognito.bridge:create_api
+  frontend:
+    cwd: slime-frontend
+    watch: vite
+    port: 8080
+    command: [npm, run, dev, --, --mode, game-cognito]
+    requires: [api, cognito]
+""")
+        specs = dev.load(root)
+        self.assertEqual(dev.infra.batch_steps(specs, "frontend"),
+                         (("game-db", "cognito"), ("api",), ("frontend",)))
+        self.assertTrue(dev.matches(specs["cognito"], ["python3", "-m", "local_cognito.provider"]))
+        self.assertTrue(dev.matches(specs["api"], ["python", "-m", "uvicorn", "app.postgres_game_api:create_game_api"]))
+        running = ({1}, {1}, True)
+        states = dict.fromkeys(specs, running)
+        states["game-db"] = dev.infra.Container("db", "RUNNING", True, "HEALTHY")
+        self.assertIn("frontend", dev.infra.dependency_notice("cognito", "x", specs, states)[1])
+        self.assertIn("종료", dev.infra.dependency_notice("api", "a", specs, states)[0])
+        states["api"] = (set(), set(), False)
+        with patch.object(dev.infra, "needs_setup", return_value=True) as setup:
+            self.assertIn("전체 Setup", dev.infra.dependency_notice("api", "a", specs, states)[0])
+            setup.assert_called_once_with(specs["api"], game_only=True)
+            setup.return_value = False
+            self.assertEqual(dev.infra.dependency_notice("api", "a", specs, states, {"cognito":"READY"}), ("", ""))
+        states["api"] = running
+        states["cognito"] = (set(), set(), False)
+        self.assertIn("cognito", dev.infra.dependency_notice("api", "s", specs, states)[0])
+        with patch.object(dev.infra, "readiness", side_effect=["READY", "HTTP 404"]):
+            self.assertEqual(dev.infra.probe(specs["api"], running).detail, "AUTH MODE")
+        with patch.object(dev.infra, "readiness", side_effect=["READY", "HTTP 503"]):
+            self.assertEqual(dev.infra.probe(specs["api"], running).detail, "AUTH ERR")
+        states["cognito"] = running
+        with patch.object(dev.infra, "readiness") as read:
+            lines = list(dev.dependency_lines("frontend", specs, states,
+                                              {"api": "AUTH ERR", "cognito": "READY"}))
+            self.assertIn("api AUTH ERR", lines[0])
+            self.assertIn("cognito READY", lines[0])
+            self.assertTrue(any("시작 차단" in line for line in lines))
+            read.assert_not_called()
+        with patch.object(Path, "read_bytes", return_value=b"vite\0--mode\0game-cognito\0"), \
+             patch.object(dev.infra, "readiness", return_value="READY") as probe:
+            self.assertTrue(dev.infra.probe(specs["frontend"], running).ready)
+            probe.assert_called_once_with(8080, "/v1/auth/local/ready", timeout=.35)
+
+    def test_game_login_requires_mode_and_post_route(self):
+        from unittest.mock import patch
+        spec = dict(watch="vite", port=8080, command=["npm", "run", "dev", "--", "--mode", "game-dev"])
+        dev.infra.configure_probe("frontend", spec)
+        state = ({111}, {110}, True)
+        with patch.object(Path, "read_bytes", return_value=b"node\0vite\0") as args, \
+             patch.object(dev.infra, "HTTPConnection") as http:
+            self.assertEqual(dev.infra.probe(spec, state).detail, "MODE!")
+            http.assert_not_called()
+            args.return_value = b"node\0vite\0--mode\0game-dev\0"
+            client = http.return_value
+            response = client.getresponse.return_value.__enter__.return_value
+            for status, allow, expected in [(200, "", False), (405, "GET", False),
+                                            (503, "", False), (405, "POST", True)]:
+                response.status = status
+                response.getheader.return_value = allow
+                self.assertEqual(dev.infra.probe(spec, state).ready, expected)
+                client.request.assert_called_with("GET", "/v1/auth/community/login")
+            args.side_effect = [b"/bin/sh\0-c\0vite\0", args.return_value]
+            self.assertTrue(dev.infra.probe(spec, ({111,112}, {110}, True)).ready)
+            args.side_effect = None
+            client.request.side_effect = ConnectionRefusedError()
+            self.assertEqual(dev.infra.probe(spec, state).detail, "AUTH DOWN")
+        spec = dict(watch="vite", port=8080, command=["vite", "--mode", "community"])
+        dev.infra.configure_probe("frontend", spec)
+        self.assertEqual(spec["healthcheck"], "tcp")
+
+    def test_probe_configuration(self):
+        root = self.logs.parent
+        path = root / "dev.local.yaml"
+        config = yaml.safe_load(path.read_text())
+        service = config["services"]["test"]
+        service.update(healthcheck="/management/health", timeout=15)
+        path.write_text(yaml.safe_dump(config))
+        self.assertEqual(dev.load(root)["test"]["timeout"], 15)
+        for key, bad in (("timeout", 0), ("timeout", True), ("timeout", 1.5),
+                         ("healthcheck", "http://example.com"), ("healthcheck", "//host"),
+                         ("healthcheck", "process"), ("healthcheck", [])):
+            with self.subTest(key=key, bad=bad):
+                service.update(healthcheck="/management/health", timeout=15)
+                service[key] = bad
+                path.write_text(yaml.safe_dump(config))
+                with self.assertRaisesRegex(ValueError, key):
+                    dev.load(root)
+
+    def test_probe_requires_watcher_and_port(self):
+        for state in ((set(), {1}, False), (set(), set(), True), ({1}, {1}, False)):
+            self.assertFalse(dev.infra.probe(self.spec, state).ready)
+        self.assertTrue(dev.infra.probe(self.spec, ({1}, set(), True)).ready)
+        services = {"test": self.spec, "child": dict(self.spec, requires=["test"])}
+        reason, _ = dev.infra.dependency_notice("child", "s", services, {"test": (set(), set(), True)})
+        self.assertIn("포트만", reason)
+
+    def test_http_readiness_and_retry(self):
+        from unittest.mock import patch
+        spec = self.infrastructure()["api"]
+        state = {"api": ({11}, {11}, True)}
+        with patch.object(dev, "snapshot", return_value=state), \
+             patch.object(dev.time, "sleep"), patch.object(dev.infra, "HTTPConnection") as http:
+            conn = http.return_value
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 503
+            self.assertEqual(dev.infra.probe(spec, state["api"]).detail, "HTTP 503")
+            response.status = 200
+            conn.request.side_effect = [ConnectionRefusedError(), None]
+            self.assertEqual(dev.wait_ready("api", spec), "READY")
+            conn.request.assert_called_with("GET", "/readyz")
+            self.assertEqual(conn.close.call_count, 3)
+            conn.request.side_effect = None
+            dev.infra.probe(dict(self.spec, healthcheck="/management/health"), state["api"])
+            conn.request.assert_called_with("GET", "/management/health")
+
+    def test_wait_for_healthy_and_worker_stability(self):
+        from unittest.mock import patch
+        specs = self.infrastructure()
+        db = dev.infra.Container("a", "RUNNING", True, "HEALTHY")
+        samples = [{"game-db": s} for s in (db._replace(health="STARTING"),
+                                             db._replace(opened=False), db)]
+        samples += [{"worker": ({pid}, set(), False)} for pid in (1, 2, 2)]
+        with patch.object(dev, "snapshot", side_effect=samples) as read, patch.object(dev.time, "sleep"):
+            self.assertEqual(dev.wait_ready("game-db", specs["game-db"]), "HEALTHY")
+            self.assertEqual(dev.wait_ready("worker", specs["worker"]), "WORK")
+            self.assertEqual(read.call_count, 6)
+        with patch.object(dev, "snapshot", return_value={"game-db": db._replace(phase="OTHER")}):
+            with self.assertRaisesRegex(ValueError, "OTHER"):
+                dev.wait_ready("game-db", specs["game-db"])
+
+    def test_wait_timeout_and_cancel(self):
+        from unittest.mock import patch
+        from threading import Event
+        spec = dict(self.spec, timeout=1)
+        with patch.object(dev, "snapshot", return_value={"test": ({1}, set(), False)}), \
+             patch.object(dev.time, "monotonic", side_effect=[0, 0, .1, .2, 1]), \
+             patch.object(dev.time, "sleep"):
+            with self.assertRaisesRegex(TimeoutError, "test.*1초.*TCP 닫힘"):
+                dev.wait_ready("test", spec)
+        cancel = Event()
+        cancel.set()
+        with patch.object(dev, "snapshot") as read, self.assertRaises(InterruptedError):
+            dev.wait_ready("test", spec, cancel=cancel)
+        read.assert_not_called()
+
     def test_game_profiles(self):
         specs = self.infrastructure()
         for name in ("api", "worker"):
@@ -250,7 +453,8 @@ with socket.socket() as sock:
     def test_dependency_panel_and_setup_gate(self):
         from unittest.mock import Mock, patch
         specs = self.infrastructure()
-        states = dict.fromkeys(specs, (set(), set(), False))
+        states = {name: dev.infra.Container("", "ABSENT", False, "-") if "container" in spec
+                  else (set(), set(), False) for name, spec in specs.items()}
         states["game-db"] = dev.infra.Container("", "ABSENT", False, "-")
         states["worker"] = ({123}, {123}, False)
         self.assertEqual(dev.status_tone(states["worker"], specs["worker"]), "ok")
@@ -276,7 +480,8 @@ with socket.socket() as sock:
         screen = Mock()
         screen.getmaxyx.return_value = (28, 96)
         screen.getch.side_effect = map(ord,"xnq")
-        states = dict.fromkeys(specs,(set(),set(),False))
+        states = {name: dev.infra.Container("", "ABSENT", False, "-") if "container" in spec
+                  else (set(), set(), False) for name, spec in specs.items()}
         states["game-db"] = dev.infra.Container("abc","RUNNING",True,"HEALTHY")
         states["worker"] = ({11},{11},False)
         with patch.object(dev, "inspect_services",return_value=(states,{},{})), \

@@ -133,6 +133,7 @@ tail -f .dev-tui/frontend.log
 | 서비스 | 포트 | 용도 |
 |---|---:|---|
 | game-db | 15433 | slime-server 전용 PostgreSQL, 별도 볼륨 |
+| cognito | 18765 | 선택형 비공개 개발 인증 서비스 |
 | worker | 없음 | slime-server의 게임 worker |
 | api | 18080 | slime-server의 PostgreSQL 게임 API |
 | postgres | 15432 | 기존 콘텐츠 편집 환경의 PostgreSQL |
@@ -141,14 +142,14 @@ tail -f .dev-tui/frontend.log
 | asset-db | 25432 | 에셋 전용 PostgreSQL |
 | assets | 8791 | 에셋 API와 발행·전달 worker |
 
-상단 `INFRA`는 TCP 연결과 HEALTHY를 모두 확인한 컨테이너 수, `DEV`는 감시 프로세스를 감지한 서비스 수입니다. 포트가 없는 worker의 TCP는 `N/A`로 표시합니다. 목록에서 `i`를 누르거나 `u`로 Setup을 열면 선택한 서비스의 준비 순서와 현재 의존성 상태가 표시됩니다. 선행 서비스는 자동으로 시작하지 않습니다.
+상단 `INFRA`는 TCP 연결과 HEALTHY를 모두 확인한 컨테이너 및 READY인 로컬 인증 서비스 수, `DEV`는 감시 프로세스를 감지한 서비스 수입니다. 포트가 없는 worker의 TCP는 `N/A`로 표시합니다. 목록에서 `i`를 누르거나 `u`로 Setup을 열면 선택한 서비스의 준비 순서와 현재 의존성 상태가 표시됩니다. 선행 서비스는 자동으로 시작하지 않습니다.
 
 #### 첫 실행
 
 1. `game-db`에서 `s → y`를 누릅니다. `NEW`면 전용 컨테이너와 영구 볼륨을 만들고, 정지 상태라면 기존 컨테이너를 시작합니다. `HEALTHY`를 확인합니다.
-2. `api`에서 `u → d → y`로 개발 환경을 준비합니다. API와 worker가 공유하는 가상환경, 맵·삽화 검사, DB 마이그레이션, 역할 권한과 채널 초기화를 수행합니다. 새 계정이 필요하면 별도 터미널에서 `cd slime-server && bash scripts/dev_game.sh account visitor`를 실행합니다.
+2. 아래 비공개 로컬 구성을 쓸 때는 먼저 `cognito`를 시작하고 READY를 확인합니다. `api`에서 `u → d → y`로 개발 환경을 준비합니다. API와 worker가 공유하는 가상환경, 맵·삽화 검사, DB 마이그레이션, 역할 권한과 채널 초기화를 수행합니다. 자체 계정 모드에서 새 계정이 필요하면 별도 터미널에서 `cd slime-server && bash scripts/dev_game.sh account visitor`를 실행합니다.
 3. `worker`, `api` 순서로 각각 `s → y`를 누릅니다. `OPEN`은 TCP 연결, `READY`는 API의 `/readyz`가 DB에서 worker와 실행 설정 일치를 확인했다는 의미입니다. 포트가 없는 worker는 프로세스 상태를 표시합니다.
-4. 시작 전 `SETUP`이 표시되면 해당 서비스 설치 기록과 의존성을 확인하세요. 게임 Setup을 다시 실행할 때는 먼저 API와 worker를 종료하세요. 혼자 실행하는 API는 worker가 준비될 때까지 `NOT READY`로 표시됩니다.
+4. 시작 전 `SETUP`이 표시되면 해당 서비스 설치 기록과 의존성을 확인하세요. 게임 Setup을 다시 실행할 때는 먼저 API와 worker를 종료하세요. 혼자 실행하는 API는 worker가 준비될 때까지 `HTTP 503`로 표시됩니다.
 
 게임은 Redis, 편집 DB, 편집 API 없이 실행할 수 있습니다. 기존 계정과 플레이 데이터는 새 DB로 자동 복사하지 않습니다. 별도 편집 환경이 필요한 경우에만 `postgres`와 `redis`를 시작하고 `content`를 실행합니다. 기존 편집 API와 종료 발행은 전환 전 소유 경로를 유지합니다. `content`의 Setup은 게임 Setup과 별개입니다.
 
@@ -172,14 +173,25 @@ services:
     profile: redis
   asset-db:
     profile: asset-db
+  cognito:
+    profile: local-cognito
   worker:
+    after: [gateway]
     profile: game-worker
   api:
+    after: [worker]
     profile: game-api
+    requires: [game-db, cognito]
+    command: [bash, ../slime-security/local_cognito/run.sh, api]
+    setup: [bash, ../slime-security/local_cognito/run.sh, api-setup]
+    auth_setup: [bash, ../slime-security/local_cognito/run.sh, auth-setup]
+    watch: local_cognito.bridge:create_api
   assets:
+    after: [gateway]
     profile: assets
     requires: [asset-db]
   content:
+    after: [gateway]
     cwd: slime-server-private
     setup: [bash, scripts/backend.sh, dev, setup]
     command: [./scripts/backend.sh, dev, start, --watch, --content-only]
@@ -188,6 +200,9 @@ services:
     port: 18083
     requires: [postgres, redis]
   gateway:
+    healthcheck: /management/health
+    timeout: 60
+    after: [game-db, postgres, redis, asset-db]
     cwd: slime-workflow
     setup: [./scripts/workflow.sh, setup, --scope, management]
     command: [./scripts/workflow.sh, gateway, --watch]
@@ -195,6 +210,7 @@ services:
     flags: [--watch]
     port: 8771
   gui:
+    after: [gateway, assets, content, api]
     cwd: slime-workflow
     setup: [./scripts/workflow.sh, setup, --scope, management]
     command: [./scripts/workflow.sh, gui, --watch]
@@ -202,14 +218,17 @@ services:
     flags: [--watch]
     port: 8770
   frontend:
+    requires: [api, cognito]
     cwd: slime-frontend
     setup: [npm, ci]
-    command: [npm, run, dev]
+    command: [npm, run, dev, --, --mode, game-cognito]
     watch: vite
     port: 8080
 ```
 
 - `cwd`는 워크스페이스 기준 작업 폴더입니다. `command`에는 포그라운드 명령을 적습니다. `requires`는 먼저 준비할 서비스 이름 목록입니다.
+- `after`는 일괄 작업에 함께 포함된 서비스 사이의 순서만 지정합니다. 예를 들어 `frontend`만 선택하면 `api`를 추가하지 않습니다. 개별 시작·종료 조건에도 영향을 주지 않습니다.
+- 설정을 읽을 때 두 목록의 미등록 서비스, 자기 참조, 목록 내 중복, 순환 의존성을 검사합니다. 사용하지 않는 서비스를 설정에서 제거하면 그 이름을 참조하는 항목도 정리하세요.
 - `watch`는 워치독 스크립트 경로의 끝부분입니다. `flags`를 지정하면 해당 인수가 모두 있어야 `DEV`로 표시합니다. 게이트웨이와 GUI는 각각 `--watch`로 실행하세요.
 - `OWN`이 `TUI`인 서비스는 `x`로 종료할 수 있습니다. 기본적으로 `r`은 해당 실행 그룹에 SIGTERM을 보내고 종료를 확인한 뒤 `command`를 다시 실행합니다. 다른 터미널에서 시작한 서비스도 `x`로 종료할 수 있습니다. 기본 재시작은 TUI가 시작한 서비스에만 적용됩니다.
 
@@ -220,3 +239,58 @@ services:
 ```
 
 `restart`를 지정하면 `r`은 소유 여부와 관계없이 그 명령만 실행합니다. 실행 제한은 120초입니다. `command`와 `restart` 모두 셸을 거치지 않는 인수 배열이므로 신뢰하는 명령만 등록하세요.
+
+### 일괄 작업 순서 계산
+
+현재는 순서 계산, 설정 검증, 준비 상태 검사와 대기 함수까지 구현했습니다. `i`에서 필수 조건과 일괄 작업의 선후 관계를 확인할 수 있습니다. 실제 시작·종료는 기존 개별 조작을 사용합니다.
+
+시작 계획에는 선택한 서비스와 그 서비스의 필수 의존성을 재귀적으로 포함합니다. 종료 계획은 명시한 대상만 정렬해 공유 DB가 자동으로 포함되지 않도록 합니다. 같은 단계 안에서는 설정 파일의 나열 순서를 유지합니다.
+
+위 12개 서비스 구성에서 전체 시작은 1단계부터, 전체 종료는 5단계부터 진행하는 순서입니다.
+
+| 단계 | 서비스 |
+|---|---|
+| 1 | game-db, postgres, redis, asset-db, cognito |
+| 2 | gateway |
+| 3 | worker, assets, content |
+| 4 | api |
+| 5 | gui, frontend |
+
+### 서비스 준비 검사
+
+i와 Setup 화면에 준비 조건과 대기 제한 시간을 표시합니다. timeout은 일괄 시작 시 준비 대기 시간으로 기본 60초이며 1~3600 사이의 정수를 사용합니다. 기존 개별 시작은 실행기 시작 후 목록을 갱신합니다.
+
+| 대상 | healthcheck | 준비 조건 |
+|---|---|---|
+| Compose 인프라 | docker | RUNNING, TCP 연결, HEALTHY |
+| 게임 worker | process | 동일 감시 PID 집합을 두 번 연속 확인 |
+| 게임 API | /readyz | 감시 프로세스, TCP 연결, HTTP 200 |
+| 관리 게이트웨이 | /management/health | 감시 프로세스, TCP 연결, HTTP 200 |
+| 개발용 Cognito | /healthz | 인증 프로세스, 포트와 로컬 HTTP 200 |
+| game-cognito 프론트엔드 | cognito-login | Vite 모드와 인증 API 준비 경로 확인 |
+| game-dev 프론트엔드 | game-login | Vite 실행 모드와 자체 계정 로그인 경로 확인 |
+| 에셋·콘텐츠·GUI·기타 프론트엔드 | tcp | 감시 프로세스와 TCP 연결 |
+
+일반 TCP 서비스의 healthcheck에는 로컬 HTTP 경로를 지정할 수 있습니다. 등록한 포트의 127.0.0.1로만 GET을 보내며 인증 정보를 전송하지 않습니다. HTTP 오류는 상태 코드로, 연결 실패는 NO REPLY로 표시합니다. TCP 검사는 로그인이나 원장 발행의 성공을 보장하지 않습니다.
+
+준비 대기 함수는 0.5초 간격으로 재검사합니다. 대기 취소나 시간 초과 시 서비스를 강제 종료하거나 재시작하지 않습니다.
+
+### 개발용 Cognito 연결
+
+위 예시는 비공개 개발 환경의 구성입니다. 공개 기본 목록은 비공개 저장소에 의존하지 않습니다. 기존 실행 환경에서 바꿀 때는 게임 진행을 저장하고 frontend → api를 종료하고 전체 Setup이 필요한 경우에만 worker를 종료한 다음 TUI를 다시 엽니다. 기존 서비스에 연결된 브라우저와 실시간 연결은 끊깁니다. 콘텐츠 편집 서비스와 DB는 종료하지 않습니다.
+
+1. game-db의 HEALTHY를 확인합니다. cognito에 SETUP이 표시되면 u → d → y로 준비하고 s → y로 시작합니다.
+2. cognito가 READY이고 게임 Setup이 유효하면 api에서 u → a → y로 인증만 준비합니다. 이때 worker는 유지할 수 있습니다. 신규 설치나 게임 의존성 변경 시에는 worker도 종료하고 api에서 u → d → y를 실행합니다. 기존 게임 Setup과 개발 전용 계정 매핑을 함께 준비합니다. worker의 Setup만으로는 인증 연결이 준비되지 않습니다.
+3. worker → api → frontend 순으로 시작합니다. api는 /readyz와 /v1/auth/local/ready를 모두 검사합니다. frontend는 game-cognito 실행 모드와 프록시를 통한 인증 경로를 검사합니다.
+4. http://localhost:8080/ 에서 로그인합니다. test는 사용자 전용입니다. 검수 계정은 가입된 test00~test09만 사용합니다. 이전 게임 DB의 캐릭터와 진행 상황은 복사하지 않습니다.
+
+MODE!는 이전 Vite 모드, AUTH MODE는 개발 인증 경로가 없는 API, AUTH ERR는 인증 서비스 연결·발급 키·DB 준비 오류를 뜻합니다. 로그인과 회원가입을 시작하기 전에도 같은 개발 인증 준비 상태를 확인합니다. cognito, api, frontend 세 행을 함께 확인하세요. 세션은 한 시간 동안 유효하며 만료 후 다시 로그인합니다.
+
+### PostgreSQL 개발 계정 로그인
+
+자체 계정 모드는 공개 game-api 프로필과 frontend의 npm run dev -- --mode game-dev 명령을 조합합니다. 이 경우 cognito 관련 의존성과 API 명령 재정의를 제외합니다. 설정을 변경했다면 TUI를 다시 열고 frontend만 선택해 r → y로 재시작하세요. 열려 있는 게임 화면의 메모리 세션은 사라집니다. http://localhost:8080/ 에서 개발 서버에 등록한 계정으로 로그인합니다. 기존 Cognito 계정은 자동 이전되지 않습니다. 계정 생성 절차는 첫 실행 항목에 있습니다.
+
+- api의 READY는 게임 DB와 worker 설정 일치를 뜻합니다.
+- frontend의 READY는 game-dev 모드로 실행한 Vite에서 로그인 경로로 GET을 보내 HTTP 405와 Allow 헤더의 POST를 확인했다는 뜻입니다. 비밀번호를 전송하거나 세션을 만들지 않습니다.
+- MODE!는 실행 모드 불일치, MODE?는 실행 프로세스 확인 실패입니다. AUTH 오류가 표시되면 api와 Vite 프록시를 확인하세요.
+- game-dev는 18765 포트의 개발용 Cognito를 사용하지 않습니다. 기본 공개 샘플은 community 모드를 유지합니다.

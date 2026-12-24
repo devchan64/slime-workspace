@@ -160,20 +160,55 @@ def needs_setup(spec):
         return True
 
 
+def ready(state):
+    if isinstance(state, Container):
+        return state.phase == "RUNNING" and state.opened and state.health == "HEALTHY"
+    return active(state)
+
+
+def dependents(name, services):
+    return [k for k, spec in services.items() if name in spec.get("requires", [])]
+
+
+def dependency_status(state):
+    if not isinstance(state, Container):
+        return "실행 중" if active(state) else "OFF"
+    if state.phase == "ABSENT":
+        return "NEW"
+    if state.phase != "RUNNING":
+        return state.phase
+    return state.health if state.opened else f"{state.health} TCP 닫힘"
+
+
+def next_step(name, services, states):
+    state = states[name]
+    spec = services[name]
+    if isinstance(state, Container):
+        if ready(state):
+            return f"{name} HEALTHY"
+        if state.phase == "ABSENT" and not spec.get("create"):
+            owners = [k for k in dependents(name, services) if services[k].get("setup")]
+            owner = owners[0] if owners else "연결 서비스"
+            return f"{owner} Setup (u → d → y) · {name} 생성"
+        if not blocked("s", state, spec):
+            return f"{name} s → y → HEALTHY"
+        return f"{name} {dependency_status(state)} · " + (
+            "HEALTHY 대기" if state.health == "STARTING" else "상태 확인")
+    return f"{name} 실행 중" if active(state) else f"{name} s → y"
+
+
 def dependency_notice(name, action, services, states):
+    if action in ("s", "r") or (action == "d" and services[name].get("profile") in ("game-api", "game-worker")):
+        missing = [dep for dep in services[name].get("requires", []) if not ready(states[dep])]
+        if missing:
+            return "먼저 " + next_step(missing[0], services, states), ""
     if action in ("s", "r") and needs_setup(services[name]):
         return f"{name} Setup 필요 · u → d → y", ""
-    if action in ("s", "r") or (action == "d" and services[name].get("profile") in ("game-api", "game-worker")):
-        missing = [dep for dep in services[name].get("requires", [])
-                   if not active(states[dep]) or isinstance(states[dep], Container)
-                   and (not states[dep].opened or states[dep].health != "HEALTHY")]
-        if missing:
-            return "먼저 HEALTHY 확인 · " + ", ".join(missing), ""
     if action == "d" and services[name].get("profile") in ("game-api","game-worker"):
         if any(active(states[k]) for k,s in services.items() if s.get("profile") in ("game-api","game-worker")):
             return "Setup 전에 api와 worker를 종료하세요.", ""
     if action in ("x", "r"):
-        users = [key for key, spec in services.items() if name in spec.get("requires", []) and active(states[key])]
+        users = [key for key in dependents(name, services) if active(states[key])]
         if any(services[k].get("profile") == "assets" or services[k]["watch"] == "scripts/dev_server.py"
                for k in users):
             return "종료 발행을 먼저 완료하세요 · " + ", ".join(users), ""

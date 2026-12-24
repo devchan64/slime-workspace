@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from itertools import chain
 from threading import Thread
 from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor
@@ -309,7 +310,7 @@ def stop_child(name, spec, expected, child):
     return f"PID {child.pid} 종료됨"
 
 
-def describe(state, spec=None, listener=None, *, summary=False):
+def describe(state, spec=None, listener=None, *, summary=False, health="-"):
     if isinstance(state, infra.Container):
         mode = {"RUNNING":"UP","EXITED":"OFF","ABSENT":"NEW","CREATED":"INIT"}.get(state.phase, state.phase)
         return f"{mode:6} {'OPEN' if state.opened else '----'}  DOC  {state.health}"
@@ -322,8 +323,11 @@ def describe(state, spec=None, listener=None, *, summary=False):
     ids = display_pids(state, listener)
     pids = ", ".join(f"{pid}*" if listener and pid == listener.pid else str(pid) for pid in ids)
     pids = f"{len(ids)}개  {pids}" if ids else "-"
-    if summary and len(ids) > 1:
-        pids = f"{len(ids)}개"
+    if summary:
+        tcp = "N/A" if spec["port"] is None else "OPEN" if opened else "----"
+        if len(ids) > 1:
+            pids = f"{len(ids)}개"
+        return f"{mode:6} {tcp:4}  {'TUI' if owners else '---'}  {health:10} {pids}"
     return f"{mode:6} {'OPEN' if opened else '----'}  {'TUI' if owners else '---'}  {pids}"
 
 
@@ -389,6 +393,7 @@ def help_lines(name, spec, width):
         restart = shlex.join(infra.compose(spec, "restart"))
     entries = [
         "조작",
+        "  i 생성 순서 · 선행 조건 · 연결 서비스 · 차단 사유",
         "  l 로그 보기    Tab 로그 전환    End 최신 로그 따라가기",
         "  PgUp/PgDn 페이지 이동    Esc 또는 q 목록 복귀",
         "  u Setup 열기    w 저장소 준비    d 선택 서비스 준비",
@@ -428,11 +433,15 @@ def help_lines(name, spec, width):
     yield from wrap_rows(entries, width)
 
 
+def cell_width(char):
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
 def wrap_rows(entries, width):
     for entry in entries:
         row, used = "", 0
         for char in entry:
-            cells = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            cells = cell_width(char)
             if used + cells > width and row:
                 yield row
                 row, used = "", 0
@@ -460,6 +469,40 @@ def run_setup(logs, name, spec, target):
                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     outcome = "완료" if result.returncode == 0 else f"실패 ({result.returncode})"
     return f"{outcome}  .dev-tui/{filename}"
+
+
+def dependency_lines(name, services, states):
+    spec = services[name]
+    deps = spec.get("requires", [])
+    users = infra.dependents(name, services)
+    yield "선행 조건  " + (" · ".join(
+        f"{k} {infra.dependency_status(states[k])}" for k in deps) or "없음")
+    if "container" in spec:
+        yield infra.next_step(name, services, states)
+    if users:
+        yield "연결 서비스  " + " · ".join(
+            f"{k} {infra.dependency_status(states[k])}" for k in users)
+    game = ("game-db", "game-api", "game-worker")
+    if spec.get("profile") in game:
+        peers = {v.get("profile"): k for k, v in services.items()
+                 if v.get("profile") in game}
+        if all(k in peers for k in game):
+            db, api, worker = (peers[k] for k in game)
+            yield f"첫 실행  1 {db} s → y (HEALTHY 확인)"
+            yield f"  2 공유 Setup 1회 (u → d → y) · {api} 또는 {worker}"
+            yield f"         3 {worker} s → y → 4 {api} s → y (READY 확인)"
+            yield f"재설치 전 {api}와 {worker}를 모두 종료하세요."
+    else:
+        for dep in deps:
+            yield infra.next_step(dep, services, states)
+        if deps:
+            yield f"선행 서비스 준비 후 {name} 시작 (s → y)"
+    for action, label in (("d", "Setup"), ("s", "시작"), ("x", "종료"), ("r", "재시작")):
+        if action == "d" and not spec.get("setup"):
+            continue
+        reason, warning = infra.dependency_notice(name, action, services, states)
+        if reason or warning:
+            yield f"{label} " + ("차단 · " + reason if reason else "주의 · " + warning)
 
 
 def setup_lines(root, repositories, name, spec):
@@ -550,7 +593,7 @@ def palette():
         return plain
 
 
-def status_tone(state):
+def status_tone(state, spec=None):
     if isinstance(state, infra.Container):
         if state.phase in ("ABSENT","EXITED","CREATED") and not state.opened:
             return None
@@ -558,7 +601,7 @@ def status_tone(state):
             return "error"
         return "ok" if state.opened and state.health == "HEALTHY" else "warning"
     watch, owners, opened = state
-    if watch and opened:
+    if watch and (opened or (spec and spec.get("profile") == "game-worker")):
         return "ok"
     if watch or owners or opened:
         return "warning"
@@ -567,7 +610,7 @@ def status_tone(state):
 
 def status_text(state, spec, listener=None):
     value = describe(state, spec, listener)
-    tone = status_tone(state)
+    tone = status_tone(state, spec)
     if not tone or not sys.stdout.isatty() or not colors_enabled():
         return value
     code = 32 if tone == "ok" else 33
@@ -594,7 +637,7 @@ def console(screen, services, logs, repositories=()):
         pass
     names = list(services)
     selection = (names[0], None)
-    folded = set()
+    folded = set(names)
     pending = job = None
     panel = None
     offset = tab = 0
@@ -655,8 +698,12 @@ def console(screen, services, logs, repositories=()):
                 size = height - 3
                 footer = " Esc/q 닫기  ↑↓ 이동  PgUp/PgDn 페이지"
                 if panel == "Setup":
-                    lines = list(wrap_rows(setup_lines(logs.parent, repositories, name, spec), width - 1))
+                    entries = chain(dependency_lines(name, services, states),
+                                    setup_lines(logs.parent, repositories, name, spec))
+                    lines = list(wrap_rows(entries, width - 1))
                     footer = " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
+                elif panel == "의존성":
+                    lines = list(wrap_rows(dependency_lines(name, services, states), width - 1))
                 elif panel == "로그":
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
                     if time.monotonic() >= log_refresh or log_width != width:
@@ -684,6 +731,11 @@ def console(screen, services, logs, repositories=()):
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = screen.getch()
                 if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))):
+                    if key == ord("d"):
+                        reason, _ = infra.dependency_notice(name, "d", services, states)
+                        if reason:
+                            message, panel, message_style = reason, None, colors["warning"]
+                            continue
                     target = "워크스페이스" if key == ord("w") else name
                     pending = chr(key), None, None, ""
                     message = f"{target} Setup 실행? [y/N]"
@@ -707,11 +759,19 @@ def console(screen, services, logs, repositories=()):
 
             watchdogs = [key for key in names if "container" not in services[key]]
             count = sum(bool(states[key][0]) for key in watchdogs)
-            line(0, f" SLIME   DEV {count}/{len(watchdogs)}   {updated}   2s", curses.A_BOLD | colors["title"])
+            containers = [states[k] for k in names if "container" in services[k]]
+            healthy = sum(infra.ready(state) for state in containers)
+            title = f" SLIME  INFRA {healthy}/{len(containers)}  DEV {count}/{len(watchdogs)}"
+            if width >= 56:
+                title += f"    {updated}  ·  2s"
+            line(0, title, curses.A_BOLD | colors["title"])
             wide = width >= 56
-            line(1, "   GROUP   SERVICE      PORT  MODE   TCP   OWN  PID / HEALTH" if wide else "   SERVICE      PORT  MODE   TCP", colors["title"])
+            header = "    GROUP   SERVICE      PORT  MODE   TCP   OWN  HEALTH     PID"
+            if width < 74:
+                header = "   SERVICE      PORT  MODE   TCP   HEALTH" if width >= 46 else "   SERVICE      PORT  MODE   TCP"
+            line(1, header, colors["title"])
             rows = max(1, height - 9)
-            start = index // rows * rows
+            start = max(0, min(index - rows // 2, len(tree) - rows))
             for i, (key, child) in enumerate(tree[start:start + rows], start):
                 mark = ">" if i == index else " "
                 port = services[key]["port"]
@@ -721,16 +781,20 @@ def console(screen, services, logs, repositories=()):
                     tone = "ok" if child.listener else None
                 else:
                     arrow = ("▶" if key in folded else "▼") if len(members) > 1 else " "
-                    status = describe(states[key], services[key], targets.get(port), summary=True)
-                    if key in health:
-                        status += "  " + health[key]
-                    if wide:
-                        text = f" {mark}{arrow}{services[key]['group']:7} {key:11} {port or '-':>5}  {status}"
+                    status = describe(states[key], services[key], targets.get(port), summary=True,
+                                      health=health.get(key, "-"))
+                    if width >= 74:
+                        text = f" {mark}{arrow} {services[key]['group']:7} {key:11} {port or '-':>5}  {status}"
                     else:
+                        state = states[key]
+                        badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
                         text = f" {mark}{arrow}{key[:11]:11} {port or '-':>5}  {status[:11]}"
-                    tone = "warning" if key in health and health[key] != "READY" else status_tone(states[key])
+                        if width >= 46:
+                            text += f"  {badge}"
+                    tone = "warning" if key in health and health[key] != "READY" else status_tone(states[key], services[key])
                 style = colors[tone] if tone else 0
                 if i == index:
+                    text += " " * max(0, width - 1 - sum(map(cell_width, text)))
                     style |= curses.A_REVERSE | curses.A_BOLD
                 line(2 + i - start, text, style)
             listener = targets.get(spec["port"])
@@ -741,17 +805,30 @@ def console(screen, services, logs, repositories=()):
                 state = states[name]
                 line(height - 7, f" {name}  {state.phase}  {state.health}", curses.A_BOLD | colors["title"])
                 line(height - 6, f" Compose  {spec['project']} / {spec['container']}  {state.identity[:12]}")
-                users = [key for key, svc in services.items() if name in svc.get("requires", [])]
+                users = infra.dependents(name, services)
                 line(height - 5, " 연결 서비스  " + (", ".join(users) or "-"))
             elif selected:
                 line(height - 6, f" {selected.role}  PID {selected.pid}  PPID {selected.parent}")
                 line(height - 5, f" {selected.command}  " + (f"포트 {spec['port']} 수신" if selected.listener else ""))
             else:
                 detail = shlex.join(spec["restart"]) if spec.get("restart") else "종료 후 시작"
+                if len(members) > 1:
+                    detail = " · ".join(f"{m.role} {m.pid}" for m in members)
                 if name in health:
                     line(height - 7, f" {name}  {health[name]}  PID {len(members)}개", colors["title"])
                 line(height - 6, " 시작    " + shlex.join(spec["command"]))
-                line(height - 5, " 재시작  " + detail)
+                line(height - 5, (" PID     " if len(members) > 1 else " 재시작  ") + detail)
+            if len(tree) < rows:
+                line(height - 8, "─" * (width - 1), colors["title"])
+            if not selected:
+                if "container" in spec:
+                    hint = infra.next_step(name, services, states)
+                else:
+                    hint = next(dependency_lines(name, services, states))
+                    if not infra.active(states[name]):
+                        reason, _ = infra.dependency_notice(name, "s", services, states)
+                        hint = reason or hint + "  ·  s → y 시작"
+                line(height - 4, " i 의존성  " + hint, colors["title"])
             if job:
                 message = f"{job_label} 진행 중  {int(time.monotonic() - started)}초   l 로그"
             style = colors["warning"] if pending else colors["title"] if job else message_style
@@ -796,8 +873,8 @@ def console(screen, services, logs, repositories=()):
                         job = pool.submit(confirmed_action, services, name, action, expected, logs, target, warning)
                         message = f"{job_label} 중"
                 continue
-            if char in ("?", "h", "l") or (char == "u" and not job):
-                panel = {"u": "Setup", "l": "로그"}.get(char, "도움말")
+            if char in ("?", "h", "l", "i") or (char == "u" and not job):
+                panel = {"u": "Setup", "l": "로그", "i": "의존성"}.get(char, "도움말")
                 offset = tab = history = log_refresh = 0
                 follow = True
                 continue

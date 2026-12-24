@@ -138,7 +138,7 @@ with socket.socket() as sock:
         screen = Mock()
         screen.getmaxyx.return_value = (24, 90)
         finished = Event()
-        keys = iter(map(ord, "jxy"))
+        keys = iter(map(ord, "\njxy"))
         def get_key():
             return next(keys, None) or (ord("q") if finished.wait(1) else -1)
         screen.getch.side_effect = get_key
@@ -229,6 +229,46 @@ with socket.socket() as sock:
             run.assert_not_called()
         states["assets"] = ({12},{12},True)
         self.assertIn("발행",check("asset-db","r",specs,states)[0])
+
+    def test_creation_guidance(self):
+        specs = self.infrastructure()
+        states = dict.fromkeys(specs, (set(), set(), False))
+        new = dev.infra.Container("", "ABSENT", False, "-")
+        states["asset-db"] = states["game-db"] = new
+        check = dev.infra.dependency_notice
+        for action in ("s", "d"):
+            self.assertIn("game-db s → y", check("api", action, specs, states)[0])
+        self.assertIn("assets Setup", dev.infra.next_step("asset-db", specs, states))
+        states["game-db"] = new._replace(phase="RUNNING", opened=True, health="STARTING")
+        self.assertIn("HEALTHY 대기", check("worker", "d", specs, states)[0])
+        states["game-db"] = states["game-db"]._replace(health="HEALTHY")
+        self.assertFalse(check("api", "d", specs, states)[0])
+        self.assertIn("Setup 필요", check("api", "s", specs, states)[0])
+        states["game-db"] = states["game-db"]._replace(opened=False)
+        self.assertIn("TCP 닫힘", check("api", "d", specs, states)[0])
+
+    def test_dependency_panel_and_setup_gate(self):
+        from unittest.mock import Mock, patch
+        specs = self.infrastructure()
+        states = dict.fromkeys(specs, (set(), set(), False))
+        states["game-db"] = dev.infra.Container("", "ABSENT", False, "-")
+        states["worker"] = ({123}, {123}, False)
+        self.assertEqual(dev.status_tone(states["worker"], specs["worker"]), "ok")
+        for width in (36, 55, 74):
+            screen = Mock()
+            screen.getmaxyx.return_value = (25, width)
+            screen.getch.side_effect = map(ord, "jiqudq")
+            with patch.object(dev, "inspect_services", return_value=(states, {}, {})), \
+                 patch.object(dev, "run_setup") as setup:
+                dev.console(screen, specs, self.logs)
+                setup.assert_not_called()
+            rows = [c.args[2] for c in screen.addnstr.call_args_list]
+            for row in rows:
+                self.assertLess(sum(map(dev.cell_width, row)), width)
+            text = "\n".join(rows)
+            for part in ("game-db NEW", "공유 Setup", "먼저 game-db s → y", "N/A"):
+                self.assertIn(part, text)
+            self.assertNotIn("Setup 실행?", text)
 
     def test_compose_console(self):
         from unittest.mock import Mock, patch

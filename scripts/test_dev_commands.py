@@ -158,6 +158,84 @@ class DevCommandsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gateway 보호"):
             dev_tui.batch_plan(specs, states, ["gateway"], stop=True)
 
+    def test_workflow_setup_gates_and_running_services(self):
+        from unittest.mock import patch
+        from scripts import dev_tui as tui
+
+        workflow = self.root / "slime-workflow"
+        def install(path):
+            file = workflow / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch(mode=0o755)
+            return file
+
+        install("scripts/workflow.sh")
+        specs = tui.load(self.root)
+        off = (set(), set(), False)
+        states = dict.fromkeys(specs, off)
+        with patch.dict("os.environ", {}, clear=True), patch.object(shutil, "which", return_value="/bin/tool"):
+            with patch.object(tui, "snapshot", return_value=states), patch.object(tui, "listeners", return_value={}):
+                health = tui.inspect_services(specs)[2]
+                self.assertEqual([health[key] for key in ("gateway", "gui")], ["SETUP", "SETUP"])
+            install(".venv/bin/python")
+            self.assertIn("hermes-mcp", dev_services.dependency_notice("gui", "s", specs, states)[0])
+            with self.assertRaisesRegex(ValueError, "hermes-mcp"):
+                tui.batch_plan(specs, states, "gui")
+            mcp = install(".local/hermes-mcp/bin/python")
+            self.assertFalse(dev_services.needs_setup(specs["gateway"]))
+            with self.assertRaisesRegex(ValueError, "필드 렌더러"):
+                tui.batch_plan(specs, states, "gui")
+            for file in ("field-renderer.mjs", "town-renderer.mjs", "phaser.mjs",
+                         "game-render-profile.mjs", "manifest.yaml"):
+                install("gui/ui/map/vendor/field-renderer/" + file)
+            with self.assertRaisesRegex(ValueError, "전투 렌더러"):
+                tui.batch_plan(specs, states, "gui")
+            for file in ("battle-renderer.mjs", "manifest.yaml"):
+                install("gui/ui/battle/vendor/battle-renderer/" + file)
+            install("../slime-frontend/package.json")
+            with self.assertRaisesRegex(ValueError, "npm ci"):
+                tui.batch_plan(specs, states, "gui")
+            install("../slime-frontend/node_modules/vite/package.json")
+            details = list(tui.setup_lines(self.root, [], "gui", specs["gui"]))
+            self.assertIn("자동 실행", " ".join(details))
+            self.assertEqual(len(tui.batch_plan(specs, states, "gui")), 2)
+            for args in (["--frontend-repo", "../custom"], ["--frontend-repo=../custom"]):
+                gui = dict(specs["gui"], command=specs["gui"]["command"] + args)
+                self.assertIn("프론트엔드 원본", dev_services.setup_hint("gui", gui))
+            install("../custom/package.json")
+            self.assertIn("Vite", dev_services.setup_hint("gui", gui))
+            gui["command"].extend(["--ui-bundle", "bundle"])
+            self.assertFalse(dev_services.needs_setup(gui))
+            with patch.dict("os.environ", FRONTEND_REPOSITORY_PATH="../missing"):
+                self.assertTrue(dev_services.needs_setup(specs["gui"]))
+                self.assertFalse(dev_services.needs_setup(gui))
+            with patch.object(shutil, "which", side_effect=lambda tool: None if tool == "flock" else "/bin/tool"):
+                with self.assertRaisesRegex(ValueError, "flock"):
+                    tui.batch_plan(specs, states, "gui")
+                install(".tmp/ui-review/latest.json")
+                self.assertFalse(dev_services.needs_setup(specs["gui"]))
+            mcp.chmod(0o644)
+            states["gateway"] = ({1}, {1}, True)
+            self.assertFalse(tui.batch_plan(specs, states, "gui")[0].change)
+            self.assertIn("hermes-mcp", dev_services.dependency_notice("gateway", "r", specs, states)[0])
+            self.assertFalse(dev_services.dependency_notice("gateway", "x", specs, states)[0])
+
+    def test_management_setup_local_path_override(self):
+        from unittest.mock import patch
+        from scripts import dev_tui as tui
+        runtime = self.root / "custom/bin/python"
+        mcp = self.root / ".local/hermes-mcp/bin/python"
+        for path in (runtime, mcp, self.root / "scripts/workflow.sh"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(mode=0o755)
+        spec = dict(self.spec, command=["./scripts/workflow.sh", "gateway", "--watch"])
+        self.config.write_text(yaml.safe_dump({"services": {"gateway": spec}}))
+        service = tui.load(self.root)["gateway"]
+        with patch.dict("os.environ", VIRTUAL_ENVIRONMENT_PATH="custom"):
+            self.assertFalse(dev_services.needs_setup(service))
+            service["setup_files"] = ["extra"]
+            self.assertTrue(dev_services.needs_setup(service))
+
     def test_onboarding_examples(self):
         import re
         workspace = Path(__file__).resolve().parents[1]

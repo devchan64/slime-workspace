@@ -4,6 +4,8 @@ from graphlib import CycleError, TopologicalSorter
 from http.client import HTTPConnection, HTTPException
 from hashlib import sha256
 import json
+import os
+import shutil
 import re
 import shlex
 import subprocess
@@ -245,8 +247,100 @@ def active(state):
     return any(state)
 
 
+class SetupIssue(NamedTuple):
+    label: str
+    remedy: str
+    required: bool = True
+
+
+def workflow_setup_issues(spec):
+    """Read-only checks for the standard workflow launcher, including local overrides."""
+    command = spec.get("command", [])
+    if len(command) < 2 or command[0] not in ("./scripts/workflow.sh", "scripts/workflow.sh"):
+        return
+    mode = command[1]
+    if mode not in ("gateway", "gui"):
+        return
+    root = spec["cwd"]
+    launcher = root / "scripts/workflow.sh"
+    if not launcher.is_file():
+        yield SetupIssue("워크플로우 실행기", "루트에서 ./slime.sh setup 및 저장소 확인")
+        return
+
+    if not os.access(launcher, os.X_OK):
+        yield SetupIssue("실행 권한", "워크플로우에서 chmod +x scripts/workflow.sh")
+        return
+
+    def configured(key, default):
+        return root / Path(os.environ.get(key, default)).expanduser()
+
+    runtime = configured("VIRTUAL_ENVIRONMENT_PATH", ".venv")
+    management = "./scripts/workflow.sh setup --scope management"
+    if not (runtime / "bin/python").is_file() or not os.access(runtime / "bin/python", os.X_OK):
+        yield SetupIssue("관리 Python", management)
+    if mode == "gateway":
+        mcp = root / ".local/hermes-mcp/bin/python"
+        if not mcp.is_file() or not os.access(mcp, os.X_OK):
+            yield SetupIssue("Agent Hub MCP", "./scripts/workflow.sh setup --scope hermes-mcp")
+        return
+
+    ui = configured("MANAGEMENT_VIRTUAL_ENVIRONMENT_PATH", runtime)
+    if ui != runtime and (not (ui / "bin/python").is_file() or not os.access(ui / "bin/python", os.X_OK)):
+        yield SetupIssue("관리 UI Python", "MANAGEMENT_VIRTUAL_ENVIRONMENT_PATH 확인")
+    if "--watch" in command:
+        for tool in ("node", "npm"):
+            if not shutil.which(tool):
+                yield SetupIssue(tool, "Node.js 22와 npm 설치 및 PATH 확인")
+        for label, folder, files in (
+            ("필드", "map/vendor/field-renderer", ("field-renderer.mjs", "town-renderer.mjs",
+                                                "phaser.mjs", "game-render-profile.mjs")),
+            ("전투", "battle/vendor/battle-renderer", ("battle-renderer.mjs",)),
+        ):
+            if not all((root / "gui/ui" / folder / file).is_file() for file in ("manifest.yaml", *files)):
+                yield SetupIssue(label + " 렌더러", "README의 렌더러 설치 절차 확인 · setup --scope renderer")
+        if not (root / "gui/node_modules/.bin/esbuild").is_file():
+            yield SetupIssue("GUI 의존성", "감시기가 npm ci 자동 실행", False)
+        if not (root / "gui/dist/app.js").is_file():
+            yield SetupIssue("GUI 번들", "감시기가 npm run build 자동 실행", False)
+
+    options = {arg.split("=", 1)[0] for arg in command[2:]}
+    if options.intersection(("--root", "--walking")):
+        return
+    frontend_path = os.environ.get("FRONTEND_REPOSITORY_PATH") or "../slime-frontend"
+    for index, arg in enumerate(command[2:], 2):
+        if arg == "--frontend-repo":
+            if index + 1 >= len(command):
+                yield SetupIssue("프론트엔드 경로", "--frontend-repo 뒤에 저장소 경로 지정")
+                return
+            frontend_path = command[index + 1]
+        elif arg.startswith("--frontend-repo="):
+            frontend_path = arg.split("=", 1)[1]
+    frontend = root / frontend_path
+    if not (frontend / "package.json").is_file():
+        yield SetupIssue("프론트엔드 원본", "slime-frontend 설치 및 --frontend-repo 또는 FRONTEND_REPOSITORY_PATH 확인")
+        return
+    if "--ui-bundle" in options:
+        return
+    # Only workflow can validate a cached bundle against the current source hash.
+    first_build = not (root / ".tmp/ui-review/latest.json").is_file()
+    if not (frontend / "node_modules/vite/package.json").is_file():
+        yield SetupIssue("검수 빌드 Vite", "프론트엔드에서 npm ci", first_build)
+    for tool in ("logrotate", "flock"):
+        if not shutil.which(tool):
+            yield SetupIssue("검수 빌드 " + tool, "설치 및 TUI 실행 셸의 PATH 확인", first_build)
+
+
+def setup_hint(name, spec):
+    issue = next((item for item in workflow_setup_issues(spec) if item.required), None)
+    if issue:
+        return f"{name} Setup 필요 · {issue.label} · {issue.remedy}"
+    return f"{name} Setup 필요 · u → d → y"
+
+
 def needs_setup(spec, *, game_only=False):
     root = spec["cwd"]
+    if any(item.required for item in workflow_setup_issues(spec)):
+        return True
     if any(not (root / path).is_file() for path in spec.get("setup_files", [])):
         return True
     if spec.get("profile") in ("game-api", "game-worker"):
@@ -400,6 +494,8 @@ def next_step(name, services, states):
             return f"{name} s → y → HEALTHY"
         return f"{name} {dependency_status(state)} · " + (
             "HEALTHY 대기" if state.health == "STARTING" else "상태 확인")
+    if not active(state) and needs_setup(spec):
+        return setup_hint(name, spec)
     return f"{name} 실행 중" if active(state) else f"{name} s → y"
 
 
@@ -424,7 +520,7 @@ def dependency_notice(name, action, services, states, health=None):
                     return f"먼저 {dep} 준비 확인 · {result.detail}", ""
                 return "먼저 " + next_step(dep, services, states), ""
     if action in ("s", "r") and needs_setup(services[name]):
-        return f"{name} Setup 필요 · u → d → y", ""
+        return setup_hint(name, services[name]), ""
     if action == "d" and services[name].get("profile") == "auth-provider" and active(states[name]):
         return "인증 서비스 종료 후 Setup을 실행하세요.", ""
     if action == "d" and services[name].get("profile") in ("game-api","game-worker"):

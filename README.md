@@ -84,6 +84,23 @@ command -v logrotate && command -v flock
 
 두 경로가 모두 출력되지 않으면 Ubuntu·Debian에서 `sudo apt-get update && sudo apt-get install logrotate util-linux`를 실행한 뒤 다시 확인하세요. 설치와 기동은 일반 사용자로 진행합니다.
 
+### TUI의 설치 누락 안내
+
+기본 설정과 같은 `./scripts/workflow.sh gateway --watch`, `./scripts/workflow.sh gui --watch`를 쓰는 로컬 설정에도 아래 검사를 적용합니다. 중지된 서비스에 `SETUP`이 표시되면 `u`에서 누락 항목과 준비 방법을 확인하세요. `d`는 관리 환경만 설치합니다. 나머지 명령은 아래 절차에 따라 터미널에서 실행하세요.
+
+| 대상 | 시작 전 확인 |
+|---|---|
+| 공통 | 실행 스크립트와 관리 Python의 실행 권한 |
+| gateway | Agent Hub용 Hermes MCP Python |
+| gui | 관리 UI Python, Node.js와 npm, 필드·전투 렌더러 파일, 프론트엔드 원본 |
+| 최초 검수 빌드 | 프론트엔드 Vite, logrotate, flock |
+
+프론트엔드 경로는 `--frontend-repo`, `FRONTEND_REPOSITORY_PATH`, 인접한 `slime-frontend` 순으로 선택합니다. 상대 경로는 `slime-workflow` 기준입니다. `--ui-bundle`로 검수 번들을 제공하면 원본은 확인하고 검수 빌드 도구 검사는 생략합니다.
+
+GUI 의존성과 번들은 감시기가 자동 설치·빌드하므로 누락 시 안내만 표시합니다. 검수 캐시 기록이 있으면 Vite·logrotate·flock 누락도 안내만 합니다. 캐시 재사용 여부는 GUI가 소스와 대조해 결정하므로 다시 빌드할 때는 세 항목이 필요합니다. 파일 검사로 패키지 정상 동작이나 렌더러 해시까지 보장하지는 않습니다.
+
+필수 항목이 빠지면 개별 시작·재시작과 일괄 시작 계획을 차단합니다. 이미 실행 중인 서비스는 일괄 시작 시 그대로 유지하고 준비 상태만 확인합니다. 종료는 설치 검사로 차단하지 않습니다.
+
 ### 1. 관리 환경 설치
 
 워크스페이스 루트에서 Bash로 시작합니다. 아래 설치와 빌드는 같은 터미널에서 순서대로 실행하세요. TUI에서 gateway 또는 gui의 Setup은 첫 번째 setup 명령만 실행합니다. 게이트웨이와 함께 시작하는 Agent Hub에는 hermes-mcp 설치도 필요합니다.

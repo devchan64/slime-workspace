@@ -592,6 +592,9 @@ def dependency_lines(name, services, states, health=None):
 
 
 def setup_lines(root, repositories, name, spec):
+    for issue in infra.workflow_setup_issues(spec):
+        level = "필수 누락" if issue.required else "시작 전 참고"
+        yield f"{level}  {issue.label} · {issue.remedy}"
     if spec.get("auth_setup"):
         yield "a  기존 게임 DB에 개발 인증만 준비 · api 종료 필요"
     yield "w  워크스페이스 저장소 검사 및 누락분 복제"
@@ -753,7 +756,7 @@ def batch_plan(services, states, targets=None, *, stop=False):
                     raise ValueError(f"{name} 포트 {port} 사용 중 · 외부 프로세스 확인")
                 change = not active
                 if change and infra.needs_setup(spec):
-                    raise ValueError(f"{name} Setup 필요 · u → d → y")
+                    raise ValueError(infra.setup_hint(name, spec))
             if change:
                 reason = unavailable("x" if stop else "s", state, spec)
                 if reason:

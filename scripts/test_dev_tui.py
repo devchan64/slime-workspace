@@ -27,6 +27,226 @@ class ConsoleTest(unittest.TestCase):
     def act(self, key):
         dev.perform("test", self.spec, key, self.state(), self.logs)
 
+    def external_server(self, port=0):
+        import subprocess
+        server = subprocess.Popen([sys.executable, "-c", """
+import socket, sys, time
+with socket.socket() as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", int(sys.argv[1])))
+    sock.listen(64)
+    print(sock.getsockname()[1], flush=True)
+    time.sleep(30)
+""", str(port)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(server.wait, 3)
+        self.addCleanup(server.terminate)
+        with server.stdout:
+            self.spec["port"] = int(server.stdout.readline())
+        return server
+
+    def test_external_stop_only_confirmed_listener(self):
+        from unittest.mock import Mock
+        server = self.external_server()
+        port = self.spec["port"]
+        target = dev.listeners([port])[port]
+        self.assertEqual(target.pid, server.pid)
+        state = self.state()
+        self.assertEqual(state, (set(), set(), True))
+        self.assertFalse(dev.unavailable("x", state, self.spec, target))
+        self.assertTrue(dev.unavailable("r", state, self.spec, target))
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 90)
+        screen.getch.side_effect = map(ord, "xnq")
+        dev.console(screen, self.services, self.logs)
+        rows = [call.args[2] for call in screen.addnstr.call_args_list]
+        self.assertTrue(any(f":{port} PID {server.pid}" in row for row in rows))
+        self.assertIsNone(server.poll())
+        dev.perform("test", self.spec, "x", state, self.logs, target)
+        self.assertEqual(server.wait(3), -dev.signal.SIGTERM)
+        self.assertFalse(dev.listening(port))
+
+    def test_external_stop_refuses_changed_listener(self):
+        server = self.external_server()
+        port = self.spec["port"]
+        target = dev.listeners([port])[port]
+        before = self.state()
+        server.terminate()
+        server.wait(3)
+        other = self.external_server(port)
+        with self.assertRaises((ProcessLookupError, ValueError)):
+            dev.perform("test", self.spec, "x", before, self.logs, target)
+        replacement = dev.listeners([port])[port]
+        with self.assertRaisesRegex(ValueError, "변경"):
+            dev.perform("test", self.spec, "x", before, self.logs, replacement._replace(inode="old"))
+        self.assertIsNone(other.poll())
+
+    def test_two_pids(self):
+        from unittest.mock import Mock, patch
+        state = ({123, 456}, {111}, True)
+        target = dev.Listener(456, "2", "socket:[3]", "node")
+        rows = [dev.Process(123, "1", 111, "sh", "실행기", None),
+                dev.Process(456, "2", 123, "node", "개발 서버", target)]
+        self.assertIn("2개  123, 456*", dev.describe(state, self.spec, target))
+        self.assertEqual(dev.tree_rows({"test": rows}, {"test"}), [("test", None)])
+        self.assertEqual(dev.tree_rows({"test": rows[:1]}, set()), [("test", None)])
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 44)
+        screen.getch.side_effect = [dev.curses.KEY_LEFT, dev.curses.KEY_RIGHT, 10, 10,
+                                    *map(ord, "jjrsxnq")]
+        with patch.object(dev, "snapshot", return_value={"test": state}), \
+             patch.object(dev, "listeners", return_value={self.spec["port"]: target}), \
+             patch.object(dev, "service_processes", return_value=rows), \
+             patch.object(dev, "stop_child") as stop, patch.object(dev, "perform") as perform:
+            dev.console(screen, self.services, self.logs)
+            stop.assert_not_called()
+            perform.assert_not_called()
+        text = "\n".join(call.args[2] for call in screen.addnstr.call_args_list)
+        for part in ("▶test", "▼test", "├─ 실행기  123", "└─ 개발 서버  456", "PPID 123",
+                     "상위 서비스", "개별 종료?", "자동 재시작", "취소됨"):
+            self.assertIn(part, text)
+
+    def test_child_stop_preserves_other_process(self):
+        self.act("s")
+        try:
+            server = self.external_server()
+            state = self.state()
+            target = dev.listeners([self.spec["port"]])[self.spec["port"]]
+            children = dev.service_processes("test", self.spec, state, target)
+            self.assertEqual(len(children), 2)
+            watch, bound = children
+            self.assertEqual(watch.role, "워치독")
+            self.assertEqual(bound.pid, server.pid)
+            with self.assertRaisesRegex(ValueError, "변경"):
+                dev.stop_child("test", self.spec, state, bound._replace(start="old"))
+            self.assertIsNone(server.poll())
+            dev.stop_child("test", self.spec, state, bound)
+            self.assertEqual(server.wait(3), -dev.signal.SIGTERM)
+            self.assertEqual(self.state()[0], {watch.pid})
+            server = self.external_server()
+            dev.stop_child("test", self.spec, self.state(), watch)
+            self.assertIsNone(server.poll())
+            self.assertTrue(dev.listening(self.spec["port"]))
+        finally:
+            if self.state()[1]:
+                self.act("x")
+
+    def test_child_confirm_dispatch(self):
+        from unittest.mock import Mock, patch
+        from threading import Event
+        state = ({123, 456}, {111}, False)
+        rows = [dev.Process(pid, "1", 111, "python", "워치독", None) for pid in state[0]]
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 90)
+        finished = Event()
+        keys = iter(map(ord, "jxy"))
+        def get_key():
+            return next(keys, None) or (ord("q") if finished.wait(1) else -1)
+        screen.getch.side_effect = get_key
+        def stop(*args):
+            finished.set()
+            return "종료됨"
+        with patch.object(dev, "snapshot", return_value={"test": state}), \
+             patch.object(dev, "service_processes", return_value=rows), \
+             patch.object(dev, "stop_child", side_effect=stop) as child, patch.object(dev, "perform") as group:
+            dev.console(screen, self.services, self.logs)
+            child.assert_called_once_with("test",self.spec,state,rows[0])
+            group.assert_not_called()
+
+    def infrastructure(self):
+        root = self.logs.parent
+        (root / "dev.local.yaml").write_text("""services:
+  game-db: {profile: game-db}
+  api: {profile: game-api}
+  worker: {profile: game-worker}
+  redis: {profile: redis}
+  asset-db: {profile: asset-db}
+  assets: {profile: assets, requires: [asset-db]}
+""")
+        return dev.load(root)
+
+    def test_game_profiles(self):
+        specs = self.infrastructure()
+        for name in ("api", "worker"):
+            self.assertEqual(specs[name]["cwd"], self.logs.parent / "slime-server")
+            self.assertEqual(specs[name]["command"], ["bash", "scripts/dev_game.sh", name])
+            self.assertEqual(specs[name]["requires"], ["game-db"])
+        self.assertIsNone(specs["worker"]["port"])
+        self.assertEqual(specs["game-db"]["port"],15433)
+        self.assertEqual(specs["redis"]["container"], "redis")
+        self.assertTrue(dev.matches(specs["worker"], ["python", "-m", "app.postgres_worker"]))
+        self.assertFalse(dev.matches(specs["api"], ["python", "-m", "app.postgres_worker"]))
+        self.assertTrue(dev.infra.needs_setup(specs["api"]))
+        self.assertIn("포트 없음", "\n".join(dev.help_lines("worker", specs["worker"], 80)))
+
+    def test_infra_health_and_identity(self):
+        spec = self.infrastructure()["redis"]
+        row = ["abc", "slime", "redis", "running", "healthy", "127.0.0.1:16379->6379/tcp",
+               str(spec["cwd"] / spec["compose"])]
+        state = dev.infra.container_state(spec, [row], True)
+        self.assertIn("HEALTHY", dev.describe(state, spec))
+        self.assertEqual(dev.status_tone(state), "ok")
+        self.assertFalse(dev.service_processes("redis", spec, state, None))
+        for rows in (None, [], [row,row], [row[:-1]+["/other/compose.yaml"]]):
+            self.assertTrue(dev.unavailable("x", dev.infra.container_state(spec,rows,True), spec))
+        self.assertFalse(dev.unavailable("s", dev.infra.Container("", "ABSENT", False, "-"),
+                                        self.infrastructure()["game-db"]))
+
+    def test_compose_actions_only_target_selected_service(self):
+        from unittest.mock import patch
+        spec = self.infrastructure()["redis"]
+        up = dev.infra.Container("redis-id","RUNNING",True,"HEALTHY")
+        down = dev.infra.Container("redis-id","EXITED",False,"-")
+        for key,verb,before,after in [("x","stop",up,down), ("s","start",down,up), ("r","restart",up,up)]:
+            with patch.object(dev,"snapshot",side_effect=[{"redis":before},{"redis":after}]), \
+                 patch.object(dev.subprocess,"run") as run, patch.object(dev.os,"killpg") as kill:
+                dev.perform("redis",spec,key,before,self.logs)
+                self.assertEqual(run.call_args.args[0],["docker","compose","-p","slime","-f",
+                                                      "docker-compose.infra.yml",verb,"redis"])
+                kill.assert_not_called()
+        with patch.object(dev,"snapshot",return_value={"redis":up._replace(identity="other")}), \
+             patch.object(dev.subprocess,"run") as run, self.assertRaises(ValueError):
+            dev.perform("redis",spec,"x",up,self.logs)
+        run.assert_not_called()
+
+    def test_dependency_checks(self):
+        from unittest.mock import patch
+        specs = self.infrastructure()
+        idle = (set(),set(),False)
+        states = dict.fromkeys(specs,idle)
+        db = dev.infra.Container("db","RUNNING",True,"STARTING")
+        states["game-db"] = db
+        states["asset-db"] = db
+        check = dev.infra.dependency_notice
+        self.assertIn("game-db",check("worker","d",specs,states)[0])
+        self.assertFalse(check("assets","d",specs,states)[0])
+        states["game-db"] = db._replace(health="HEALTHY")
+        states["worker"] = ({11},{11},False)
+        self.assertIn("worker",check("game-db","x",specs,states)[1])
+        self.assertIn("종료",check("api","d",specs,states)[0])
+        with patch.object(dev,"snapshot",return_value=states), patch.object(dev,"perform") as run:
+            with self.assertRaisesRegex(ValueError,"변경"):
+                dev.confirmed_action(specs,"game-db","x",db,self.logs,None,"")
+            run.assert_not_called()
+        states["assets"] = ({12},{12},True)
+        self.assertIn("발행",check("asset-db","r",specs,states)[0])
+
+    def test_compose_console(self):
+        from unittest.mock import Mock, patch
+        specs = self.infrastructure()
+        screen = Mock()
+        screen.getmaxyx.return_value = (28, 96)
+        screen.getch.side_effect = map(ord,"xnq")
+        states = dict.fromkeys(specs,(set(),set(),False))
+        states["game-db"] = dev.infra.Container("abc","RUNNING",True,"HEALTHY")
+        states["worker"] = ({11},{11},False)
+        with patch.object(dev, "inspect_services",return_value=(states,{},{})), \
+             patch.object(dev,"perform") as run:
+            dev.console(screen,specs,self.logs)
+            run.assert_not_called()
+        text = "\n".join(c.args[2] for c in screen.addnstr.call_args_list)
+        for value in ("INFRA", "HEALTHY", "사용 중 · worker", "취소됨"):
+            self.assertIn(value,text)
+
     def test_watch(self):
         self.assertFalse(dev.matches(self.spec, ["python", "watch.py"]))
         self.assertTrue(dev.matches(self.spec, ["python", "/a/watch.py", "--watch"]))

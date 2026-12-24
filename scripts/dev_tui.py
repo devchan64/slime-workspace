@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import select
 import signal
 import socket
 import subprocess
@@ -12,9 +13,15 @@ import sys
 import time
 import unicodedata
 from threading import Thread
+from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor
 
 import yaml
+
+if __package__:
+    from . import dev_services as infra
+else:
+    import dev_services as infra
 
 
 def asset_profile():
@@ -27,26 +34,33 @@ def asset_profile():
 
 def load(root):
     path = root / "dev.local.yaml"
-    services = yaml.safe_load(path.read_text())["services"] if path.exists() else {
-        "frontend": dict(cwd="slime-frontend", command=["npm", "run", "dev", "--", "--mode", "community"],
-                         setup=["npm", "ci"], watch="vite", port=8080)
-    }
-    if not path.exists() and (root / "slime-assets/scripts/asset.sh").is_file():
-        services["assets"] = {"profile": "assets"}
+    services = yaml.safe_load(path.read_text())["services"] if path.exists() else infra.defaults(root)
     if not isinstance(services, dict) or not services:
         raise ValueError("services 목록을 확인하세요")
     for name, spec in services.items():
         if not isinstance(spec, dict):
             raise ValueError(f"{name} 서비스 설정 오류")
-        if spec.get("profile") == "assets":
+        profile = spec.get("profile")
+        if profile == "assets":
             services[name] = spec = {**asset_profile(), **spec}
+        elif profile in infra.PROFILES:
+            services[name] = spec = {**infra.PROFILES[profile], **spec}
+        if "container" in spec:
+            spec.update(group="INFRA", command=spec.get("create") or infra.compose(spec, "start"),
+                        watch=spec["container"])
+        spec.setdefault("group", {"frontend":"CLIENT","gateway":"TOOL","gui":"TOOL"}.get(name,"SERVER"))
+        if not isinstance(spec.get("requires", []), list) or any(
+                dep == name or dep not in services for dep in spec.get("requires", [])):
+            raise ValueError(f"{name} 서비스 의존성을 확인하세요.")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
             raise ValueError("서비스 이름 오류")
         for key in ("command", "flags", "restart", "setup"):
             values = spec.get(key, [])
             if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
                 raise ValueError(f"{name}.{key} 명령 배열 오류")
-        if not spec["command"] or not spec["watch"] or not 0 < spec["port"] < 65536:
+        port = spec.get("port")
+        valid_port = (profile == "game-worker" and port is None) or (type(port) is int and 0 < port < 65536)
+        if not spec["command"] or not spec["watch"] or not valid_port:
             raise ValueError(name)
         spec["cwd"] = (root / spec["cwd"]).resolve()
         if not spec["cwd"].is_relative_to(root):
@@ -99,26 +113,231 @@ def listening(port):
 
 
 def snapshot(services):
-    return {name: (watch, owners, listening(services[name]["port"]))
-            for name, (watch, owners) in processes(services).items()}
+    hosts = {name: spec for name, spec in services.items() if "container" not in spec}
+    result = {}
+    for name, (watch, owners) in processes(hosts).items():
+        port = hosts[name]["port"]
+        result[name] = (watch, owners, bool(port and listening(port)))
+    if len(hosts) != len(services):
+        rows = infra.docker_rows()
+        for name, spec in services.items():
+            if "container" in spec:
+                result[name] = infra.container_state(spec, rows, listening(spec["port"]))
+    return {name:result[name] for name in services}
 
 
-def describe(state, spec=None):
+def inspect_services(services):
+    states = snapshot(services)
+    targets = listeners(s["port"] for k,s in services.items() if "container" not in s and states[k][2])
+    health = {k: infra.readiness(s["port"]) for k,s in services.items()
+              if s.get("profile") == "game-api" and states[k][2]}
+    for k, spec in services.items():
+        if not infra.active(states[k]) and infra.needs_setup(spec):
+            health[k] = "SETUP"
+    return states, targets, health
+
+
+class Listener(NamedTuple):
+    pid: int
+    start: str
+    inode: str
+    command: str
+
+
+def listeners(ports):
+    """Resolve local TCP LISTEN sockets once for all displayed ports."""
+    sockets = {port: set() for port in ports}
+    if not sockets:
+        return {}
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = Path("/proc/net", table).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {}
+        for line in lines:
+            fields = line.split()
+            address, number = fields[1].split(":")
+            port = int(number, 16)
+            if port not in sockets or fields[3] != "0A":
+                continue
+            # /proc/net stores each 32-bit address word in host byte order.
+            raw = b"".join(int(address[i:i+8], 16).to_bytes(4, sys.byteorder)
+                           for i in range(0, len(address), 8))
+            if raw in (bytes(4), bytes(16), socket.inet_aton("127.0.0.1"),
+                       socket.inet_pton(socket.AF_INET6, "::ffff:127.0.0.1")):
+                sockets[port].add(fields[9])
+    unique = {f"socket:[{next(iter(ids))}]": port for port, ids in sockets.items() if len(ids) == 1}
+    found = {}
+    if unique:
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if proc.stat().st_uid != os.geteuid():
+                    continue
+                for fd in (proc / "fd").iterdir():
+                    try:
+                        inode = os.readlink(fd)
+                    except OSError:
+                        continue
+                    if inode in unique:
+                        start = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                        command = (proc / "comm").read_text(errors="replace").strip()
+                        command = "".join(c for c in command if c.isprintable())
+                        found.setdefault(unique[inode], set()).add(Listener(int(proc.name), start, inode, command))
+            except (OSError, IndexError):
+                continue
+    return {port: next(iter(items)) for port, items in found.items() if len(items) == 1}
+
+
+def terminate_pid(spec, pid, unchanged):
+    if not pid or pid in (1, os.getpid()):
+        raise ValueError("포트 소유 PID를 확인할 수 없습니다.")
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise ValueError("개별 종료에는 Linux pidfd 지원이 필요합니다.")
+    fd = os.pidfd_open(pid)
+    try:
+        if not unchanged():
+            raise ValueError("프로세스가 변경됐습니다. 다시 선택하세요.")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        if not poll.poll(60000 if spec.get("profile") == "assets" else 15000):
+            raise ValueError("프로세스 종료 대기 초과. 강제 종료하지 않았습니다.")
+    finally:
+        os.close(fd)
+
+
+def stop_external(spec, target):
+    port = spec["port"]
+    if not target:
+        raise ValueError("종료 대상을 확인하세요.")
+    terminate_pid(spec, target.pid, lambda: listeners([port]).get(port) == target)
+    if listening(port):
+        raise ValueError(f"PID {target.pid} 종료 후에도 포트 {port} 사용 중. 감시기를 확인하세요.")
+    return f"외부 PID {target.pid} 종료됨"
+
+
+def display_pids(state, listener):
+    return sorted(state[0] | ({listener.pid} if listener else set()))
+
+
+class Process(NamedTuple):
+    pid: int
+    start: str
+    parent: int
+    command: str
+    role: str
+    listener: Listener | None
+
+
+def service_processes(name, spec, state, listener):
+    """Keep the creation time in the row identity so refresh cannot retarget a key."""
+    rows = []
+    if isinstance(state, infra.Container):
+        return rows
+    for pid in display_pids(state, listener):
+        bound = listener if listener and listener.pid == pid else None
+        try:
+            proc = Path("/proc") / str(pid)
+            if proc.stat().st_uid != os.geteuid():
+                raise PermissionError
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            parent, start = int(fields[1]), fields[19]
+            command = (proc / "comm").read_text(errors="replace").strip()
+            command = "".join(c for c in command if c.isprintable())
+            argv = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
+        except (OSError, IndexError, ValueError):
+            rows.append(Process(pid, "", 0, "?", "미확인", bound))
+            continue
+        if bound:
+            if pid not in state[0] and parent not in state[0] and pid not in state[1]:
+                role = "외부 서버"
+            elif spec["watch"] == "vite":
+                role = "개발 서버"
+            elif name == "gui":
+                role = "GUI 서버"
+            elif spec.get("profile") == "assets":
+                role = "에셋 API"
+            elif name in ("api", "content", "gateway"):
+                role = "API 서버"
+            else:
+                role = "수신 서버"
+        elif command in ("sh", "bash", "dash", "npm", "pnpm", "yarn") or command.startswith("npm "):
+            role = "실행기"
+        elif "--watch" in argv or "--reload" in argv:
+            role = "워치독"
+        else:
+            role = "감시"
+        if bound and (start != bound.start or command != bound.command):
+            start, role = "", "미확인"
+        rows.append(Process(pid, start, parent, command, role, bound))
+    parents = {row.parent for row in rows}
+    return sorted(rows, key=lambda row: (row.pid not in parents, bool(row.listener), row.pid))
+
+
+def process_line(child, members, port, wide=True):
+    branch = "└─" if child == members[-1] else "├─"
+    suffix = f" :{port} 수신" if child.listener else ""
+    command = f"  {child.command}" if wide else ""
+    return f"{branch} {child.role}  {child.pid}{suffix}{command}"
+
+
+def tree_rows(groups, folded):
+    rows = []
+    for name, children in groups.items():
+        rows.append((name, None))
+        if len(children) > 1 and name not in folded:
+            rows.extend((name, child) for child in children)
+    return rows
+
+
+def stop_child(name, spec, expected, child):
+    if not child.start or child.pid in (1, os.getpid()):
+        raise ValueError("프로세스를 확인할 수 없습니다.")
+    if spec.get("profile") == "assets" and child.pid not in expected[0]:
+        raise ValueError("에셋 API의 종료 발행을 위해 상위 서비스를 선택하세요.")
+
+    def unchanged():
+        state = snapshot({name: spec})[name]
+        bound = listeners([spec["port"]]).get(spec["port"])
+        return state == expected and child in service_processes(name, spec, state, bound)
+
+    terminate_pid(spec, child.pid, unchanged)
+    if child.listener and listening(spec["port"]):
+        return f"PID {child.pid} 종료됨 · 포트 재사용 중"
+    return f"PID {child.pid} 종료됨"
+
+
+def describe(state, spec=None, listener=None, *, summary=False):
+    if isinstance(state, infra.Container):
+        mode = {"RUNNING":"UP","EXITED":"OFF","ABSENT":"NEW","CREATED":"INIT"}.get(state.phase, state.phase)
+        return f"{mode:6} {'OPEN' if state.opened else '----'}  DOC  {state.health}"
     watch, owners, opened = state
     mode = "DEV" if watch else "WAIT" if owners else "OTHER" if opened else "OFF"
+    if watch and spec and spec.get("profile") == "game-worker":
+        mode = "WORK"
     if watch and spec and spec.get("profile") == "assets":
         mode = "API"
-    pids = ",".join(map(str, sorted(watch))) or "-"
+    ids = display_pids(state, listener)
+    pids = ", ".join(f"{pid}*" if listener and pid == listener.pid else str(pid) for pid in ids)
+    pids = f"{len(ids)}개  {pids}" if ids else "-"
+    if summary and len(ids) > 1:
+        pids = f"{len(ids)}개"
     return f"{mode:6} {'OPEN' if opened else '----'}  {'TUI' if owners else '---'}  {pids}"
 
 
-def perform(name, spec, action, expected, logs):
+def perform(name, spec, action, expected, logs, target=None):
     def current():
         return snapshot({name: spec})[name]
 
+    if "container" in spec:
+        return infra.operate(name, spec, action, expected, logs, current)
     watch, owners, opened = current()
     if (watch, owners, opened) != expected:
         raise ValueError("상태 변경됨. 다시 선택하세요")
+    if action == "x" and not owners and opened:
+        return stop_external(spec, target)
     with (logs / (name + ".log")).open("ab") as log:
         io = dict(cwd=spec["cwd"], stdin=subprocess.DEVNULL, stdout=log,
                   stderr=subprocess.STDOUT, start_new_session=True)
@@ -166,24 +385,34 @@ def perform(name, spec, action, expected, logs):
 
 def help_lines(name, spec, width):
     restart = shlex.join(spec["restart"]) if spec.get("restart") else "TUI 실행 그룹 종료 후 다시 시작"
+    if "container" in spec:
+        restart = shlex.join(infra.compose(spec, "restart"))
     entries = [
         "조작",
         "  l 로그 보기    Tab 로그 전환    End 최신 로그 따라가기",
         "  PgUp/PgDn 페이지 이동    Esc 또는 q 목록 복귀",
         "  u Setup 열기    w 저장소 준비    d 선택 서비스 준비",
         "  ↑/↓ 또는 k/j  서비스 선택    Space  즉시 갱신 (기본 2초)",
+        "  ← 접기    → 펼치기    Enter 접기·펼치기 전환",
         "  s 시작    r 재시작    x 종료    y 확인    다른 키 취소",
+        "  상위 행은 서비스 제어, 하위 행은 선택 PID만 종료",
+        "  감시기가 있으면 서버가 다시 시작될 수 있습니다.",
         "  q 목록에서 화면만 닫기 (서비스 유지)",
         "",
         "상태",
         "  DEV    워치독 감지. PID는 감시 프로세스 번호",
+        "  DOC    Compose 서비스 · TCP와 컨테이너 상태를 별도 확인",
+        "  NEW    컨테이너 미생성 · WORK 포트 없는 게임 worker",
+        "  READY  게임 API와 worker의 구동 설정 일치",
         "  WAIT   TUI 실행기만 감지. 오래 걸리면 로그 확인",
         "  OTHER  포트만 열림. 기존 프로세스 확인 후 시작",
         "  OFF    실행기와 워치독 미감지, 포트 닫힘",
         "  OPEN   TCP 연결 성공. 앱 준비 상태는 별도 확인",
-        "  OWN이 TUI인 경우에만 종료와 기본 재시작 가능",
+        "  PID의 *는 해당 포트에서 연결을 받는 프로세스입니다.",
+        "  x 외부 서버 종료는 포트와 PID를 확인한 후 y",
+        "  기본 재시작은 TUI 또는 DOC가 표시된 서비스에서 가능합니다.",
         "",
-        f"{name}  /  127.0.0.1:{spec['port']}",
+        f"{name}  /  127.0.0.1:{spec['port']}" if spec["port"] else f"{name}  /  포트 없음",
         "  감시  " + shlex.join([spec["watch"], *spec.get("flags", [])]),
         "  시작  " + shlex.join(spec["command"]),
         "  재시작  " + restart,
@@ -260,15 +489,20 @@ def log_tail(path):
             for row in text.expandtabs(4).splitlines()[-300:]] or ["로그 대기 중"]
 
 
-def unavailable(action, state, spec):
+def unavailable(action, state, spec, target=None):
+    if isinstance(state, infra.Container):
+        return infra.blocked(action, state, spec)
     watch, owners, opened = state
     if action == "s":
         if watch or owners:
             return "이미 실행 중입니다."
         if opened:
             return f"포트 {spec['port']} 사용 중. 기존 서비스를 확인하세요."
+    elif action == "x" and not owners and opened:
+        if not target or target.pid in (1, os.getpid()):
+            return f"포트 {spec['port']}의 단일 소유 PID를 확인할 수 없습니다."
     elif not owners and not (action == "r" and spec.get("restart")):
-        return "TUI가 시작한 서비스만 제어할 수 있습니다."
+        return "외부 서비스는 열린 포트에서 x로 종료하세요." if action == "r" else "종료할 서버가 없습니다."
     return ""
 
 
@@ -298,6 +532,12 @@ def palette():
 
 
 def status_tone(state):
+    if isinstance(state, infra.Container):
+        if state.phase in ("ABSENT","EXITED","CREATED") and not state.opened:
+            return None
+        if state.phase == "ERROR" or state.health == "UNHEALTHY":
+            return "error"
+        return "ok" if state.opened and state.health == "HEALTHY" else "warning"
     watch, owners, opened = state
     if watch and opened:
         return "ok"
@@ -306,13 +546,23 @@ def status_tone(state):
     return None
 
 
-def status_text(state, spec):
-    value = describe(state, spec)
+def status_text(state, spec, listener=None):
+    value = describe(state, spec, listener)
     tone = status_tone(state)
     if not tone or not sys.stdout.isatty() or not colors_enabled():
         return value
     code = 32 if tone == "ok" else 33
     return f"\033[{code}m{value}\033[0m"
+
+
+def confirmed_action(services, name, action, expected, logs, target, warning):
+    spec = services[name]
+    reason, current_warning = infra.dependency_notice(name, action, services, snapshot(services))
+    if reason or warning != current_warning:
+        raise ValueError(reason or "연결 서비스가 변경됐습니다. 다시 확인하세요.")
+    if action == "d":
+        return run_setup(logs, name, spec, action)
+    return perform(name, spec, action, expected, logs, target)
 
 
 def console(screen, services, logs, repositories=()):
@@ -324,7 +574,8 @@ def console(screen, services, logs, repositories=()):
     except curses.error:
         pass
     names = list(services)
-    index = 0
+    selection = (names[0], None)
+    folded = set()
     pending = job = None
     panel = None
     offset = tab = 0
@@ -349,10 +600,19 @@ def console(screen, services, logs, repositories=()):
                 job = None
                 refresh = 0
             if time.monotonic() >= refresh:
-                states = snapshot(services)
+                states, targets, health = inspect_services(services)
+                groups = {k: service_processes(k, svc, states[k], targets.get(svc["port"]))
+                          for k, svc in services.items()}
                 updated = time.strftime("%H:%M:%S")
                 refresh = time.monotonic() + 2
-            name = names[index]
+            tree = tree_rows(groups, folded)
+            if selection not in tree:
+                selection = (selection[0], None)
+                if pending:
+                    pending = None
+                    message = "프로세스가 변경돼 요청을 취소했습니다."
+            index = tree.index(selection)
+            name, selected = selection
             spec = services[name]
             height, width = screen.getmaxyx()
             screen.erase()
@@ -405,7 +665,7 @@ def console(screen, services, logs, repositories=()):
                 key = screen.getch()
                 if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))):
                     target = "워크스페이스" if key == ord("w") else name
-                    pending = chr(key), None
+                    pending = chr(key), None, None, ""
                     message = f"{target} Setup 실행? [y/N]"
                     panel = None
                 elif key in (27, ord("q"), ord("?"), ord("h")):
@@ -421,36 +681,72 @@ def console(screen, services, logs, repositories=()):
                     follow = False
                 continue
 
-            watchdogs = [key for key in names if services[key].get("profile") != "assets"]
+            watchdogs = [key for key in names if "container" not in services[key]]
             count = sum(bool(states[key][0]) for key in watchdogs)
             line(0, f" SLIME   DEV {count}/{len(watchdogs)}   {updated}   2s", curses.A_BOLD | colors["title"])
             wide = width >= 56
-            line(1, "   SERVICE            PORT  MODE   TCP   OWN  PID" if wide else "   SERVICE      PORT  MODE   TCP", colors["title"])
+            line(1, "   GROUP   SERVICE      PORT  MODE   TCP   OWN  PID / HEALTH" if wide else "   SERVICE      PORT  MODE   TCP", colors["title"])
             rows = max(1, height - 9)
             start = index // rows * rows
-            for i, key in enumerate(names[start:start + rows], start):
+            for i, (key, child) in enumerate(tree[start:start + rows], start):
                 mark = ">" if i == index else " "
-                length = 17 if wide else 11
-                status = describe(states[key], services[key])
-                if not wide:
-                    status = status[:11]
-                tone = status_tone(states[key])
+                port = services[key]["port"]
+                members = groups[key]
+                if child:
+                    text = f" {mark} " + process_line(child, members, port, wide)
+                    tone = "ok" if child.listener else None
+                else:
+                    arrow = ("▶" if key in folded else "▼") if len(members) > 1 else " "
+                    status = describe(states[key], services[key], targets.get(port), summary=True)
+                    if key in health:
+                        status += "  " + health[key]
+                    if wide:
+                        text = f" {mark}{arrow}{services[key]['group']:7} {key:11} {port or '-':>5}  {status}"
+                    else:
+                        text = f" {mark}{arrow}{key[:11]:11} {port or '-':>5}  {status[:11]}"
+                    tone = "warning" if key in health and health[key] != "READY" else status_tone(states[key])
                 style = colors[tone] if tone else 0
                 if i == index:
                     style |= curses.A_REVERSE | curses.A_BOLD
-                line(2 + i - start, f" {mark} {key[:length]:{length}} {services[key]['port']:5}  {status}", style)
-            detail = shlex.join(spec["restart"]) if spec.get("restart") else "종료 후 시작"
-            line(height - 7, f" {index + 1}/{len(names)}  {name}   {describe(states[name], spec)}", curses.A_BOLD | colors["title"])
-            line(height - 6, " 시작    " + shlex.join(spec["command"]))
-            line(height - 5, " 재시작  " + detail)
+                line(2 + i - start, text, style)
+            listener = targets.get(spec["port"])
+            members = groups[name]
+            line(height - 7, f" {names.index(name) + 1}/{len(names)}  {name}   PID {len(members)}개",
+                 curses.A_BOLD | colors["title"])
+            if "container" in spec:
+                state = states[name]
+                line(height - 7, f" {name}  {state.phase}  {state.health}", curses.A_BOLD | colors["title"])
+                line(height - 6, f" Compose  {spec['project']} / {spec['container']}  {state.identity[:12]}")
+                users = [key for key, svc in services.items() if name in svc.get("requires", [])]
+                line(height - 5, " 연결 서비스  " + (", ".join(users) or "-"))
+            elif selected:
+                line(height - 6, f" {selected.role}  PID {selected.pid}  PPID {selected.parent}")
+                line(height - 5, f" {selected.command}  " + (f"포트 {spec['port']} 수신" if selected.listener else ""))
+            else:
+                detail = shlex.join(spec["restart"]) if spec.get("restart") else "종료 후 시작"
+                if name in health:
+                    line(height - 7, f" {name}  {health[name]}  PID {len(members)}개", colors["title"])
+                line(height - 6, " 시작    " + shlex.join(spec["command"]))
+                line(height - 5, " 재시작  " + detail)
             if job:
                 message = f"{job_label} 진행 중  {int(time.monotonic() - started)}초   l 로그"
             style = colors["warning"] if pending else colors["title"] if job else message_style
-            line(height - 3, message or " ↑↓ 서비스 선택   2초마다 상태 갱신", curses.A_BOLD | (style if message else 0))
+            line(height - 3, message or " ↑↓ 선택   ←→ 접기·펼치기   Enter 전환", curses.A_BOLD | (style if message else 0))
             if pending:
-                line(height - 2, " y 실행   그 외 취소", curses.A_REVERSE | colors["warning"])
+                prompt = " y 실행   그 외 취소"
+                if pending[3]:
+                    prompt = f" {pending[3]} · y 실행"
+                elif selected:
+                    prompt = " y 종료 · 그 외 취소"
+                    if spec.get("profile") == "assets":
+                        prompt += " · 종료 발행 대기"
+                    elif selected.listener:
+                        prompt += " · 자동 재시작 가능"
+                    else:
+                        prompt += " · 자식 종료 가능"
+                line(height - 2, prompt, curses.A_REVERSE | colors["warning"])
             elif not job:
-                line(height - 2, " s 시작  r 재시작  x 종료  u Setup")
+                line(height - 2, " x 개별 종료   ← 서비스로" if selected else " s 시작  r 재시작  x 종료  u Setup")
             footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
             line(height - 1, footer + ("  Space 새로고침" if wide else ""), curses.A_REVERSE | colors["title"])
             key = screen.getch()
@@ -458,7 +754,7 @@ def console(screen, services, logs, repositories=()):
                 continue
             char = chr(key) if 0 <= key < 256 else ""
             if pending:
-                action, expected = pending
+                action, expected, target, warning = pending
                 pending = None
                 message_style = 0
                 message = "취소됨"
@@ -466,12 +762,15 @@ def console(screen, services, logs, repositories=()):
                     started = time.monotonic()
                     job_label = "워크스페이스" if action == "w" else name
                     job_label += " " + actions.get(action, "Setup")
-                    if action in ("w", "d"):
+                    if action == "w":
                         job = pool.submit(run_setup, logs, name, spec, action)
                         message = "Setup 실행 중"
+                    elif isinstance(target, Process):
+                        job = pool.submit(stop_child, name, spec, expected, target)
+                        message = f"{name} PID {target.pid} 종료 중"
                     else:
-                        job = pool.submit(perform, name, spec, action, expected, logs)
-                        message = f"{name} {actions[action]} 중"
+                        job = pool.submit(confirmed_action, services, name, action, expected, logs, target, warning)
+                        message = f"{job_label} 중"
                 continue
             if char in ("?", "h", "l") or (char == "u" and not job):
                 panel = {"u": "Setup", "l": "로그"}.get(char, "도움말")
@@ -483,17 +782,42 @@ def console(screen, services, logs, repositories=()):
             if key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")):
                 if not job:
                     message = ""
-                index = (index + (-1 if key in (curses.KEY_UP, ord("k")) else 1)) % len(names)
+                step = -1 if key in (curses.KEY_UP, ord("k")) else 1
+                selection = tree[(index + step) % len(tree)]
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_ENTER, 10, 13):
+                if len(members) > 1:
+                    if key == curses.KEY_LEFT or (key != curses.KEY_RIGHT and name not in folded):
+                        folded.add(name)
+                        selection = (name, None)
+                    else:
+                        folded.discard(name)
+                if not job:
+                    message = ""
             elif char in actions and not job:
                 message_style = colors["warning"]
-                message = unavailable(char, states[name], spec)
+                if selected:
+                    if char != "x":
+                        message = "시작·재시작은 상위 서비스에서 실행하세요."
+                    elif not selected.start or selected.pid in (1, os.getpid()):
+                        message = "PID를 확인할 수 없어 종료하지 않습니다."
+                    else:
+                        pending = char, states[name], selected, ""
+                        message = f"PID {selected.pid} {selected.role} 개별 종료? [y/N]"
+                    continue
+                reason, warning = infra.dependency_notice(name, char, services, states)
+                message = reason or unavailable(char, states[name], spec, listener)
                 if message:
                     continue
-                pending = char, states[name]
+                pending = char, states[name], listener, warning
                 message = f"{name} {actions[char]}? [y/N]"
                 if spec.get("profile") == "assets":
                     note = {"x": "종료 발행", "s": "원장 동기화", "r": "발행 후 동기화"}
                     message = f"{name} {actions[char]} · {note[char]}? [y/N]"
+                if warning:
+                    message = f"{name} {actions[char]}? {warning} [y/N]"
+                if char == "x" and "container" not in spec and not states[name][1] and listener:
+                    verb = "종료 발행" if spec.get("profile") == "assets" else "종료"
+                    message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
             elif char == " ":
                 refresh = 0
 
@@ -502,9 +826,18 @@ def main(root, status, repositories):
     try:
         services = load(root)
         if status:
-            print("SERVICE            PORT  MODE   TCP   OWN  PID")
-            for name, state in snapshot(services).items():
-                print(f"{name:17} {services[name]['port']:5}  {status_text(state, services[name])}")
+            print("GROUP   SERVICE      PORT  MODE   TCP   OWN  PID (* 수신) / HEALTH")
+            states, targets, health = inspect_services(services)
+            for name, state in states.items():
+                spec = services[name]
+                port = spec["port"]
+                listener = targets.get(port)
+                status = status_text(state, spec, listener)
+                print(f"{spec['group']:7} {name:11} {port or '-':>5}  {status}  {health.get(name, '')}".rstrip())
+                members = service_processes(name, spec, state, listener)
+                if len(members) > 1:
+                    for child in members:
+                        print("  " + process_line(child, members, port))
             return 0
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise ValueError("대화형 터미널에서 실행하세요")

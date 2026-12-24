@@ -9,3 +9,4 @@
 !/scripts/dev_tui.py
 !/scripts/test_dev_tui.py
 !/slime.sh
+!/scripts/dev_services.py

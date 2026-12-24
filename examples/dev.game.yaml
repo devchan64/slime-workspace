@@ -1,0 +1,11 @@
+services:
+  game-db: {profile: game-db}
+  worker: {profile: game-worker}
+  api: {profile: game-api, after: [worker]}
+  frontend:
+    cwd: slime-frontend
+    requires: [api]
+    setup: [npm, ci]
+    command: [npm, run, dev, --, --mode, game-dev]
+    watch: vite
+    port: 8080

@@ -5,7 +5,11 @@ import re
 import subprocess
 import sys
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    sys.exit("PyYAML을 불러올 수 없습니다. README.md의 시작하기에서 가상환경을 준비하고 "
+             ".venv/bin/python -m pip install PyYAML==6.0.3 을 실행하세요.")
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()

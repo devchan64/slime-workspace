@@ -11,16 +11,28 @@ case ${1-} in
     -h|--help|help)
         cat <<'HELP'
 사용법  ./slime.sh [명령]
+  doctor [sample|game|private]  설치 준비 확인 (기본 sample)
   tui         개발 서비스 관리 화면 (기본)
   dev-commands  현재 설정의 서비스별 준비·시작 명령 조회 (실행 없음)
   dev-status  개발 서비스 상태 조회
   status      저장소 상태 조회
   setup       누락된 저장소 복제 및 검사
+
+처음 실행  README.md의 시작하기 → ./slime.sh setup → ./slime.sh doctor sample
+공개 샘플은 Docker Compose로 실행합니다. TUI는 PostgreSQL 개발용입니다.
 HELP
         exit 0 ;;
 esac
 
 if [ "$#" -eq 0 ]; then
     set -- tui
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo 'Python 3.10 이상과 venv, pip를 설치하세요. README.md의 시작하기를 참고하세요.' >&2
+    exit 1
+fi
+if [ "$1" = doctor ]; then
+    shift
+    exec python3 -B scripts/doctor.py "$@"
 fi
 exec python3 scripts/workspace.py "$@"

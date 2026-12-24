@@ -113,3 +113,57 @@ class DevCommandsTest(unittest.TestCase):
                          ["game-db", "worker", "api", "frontend"])
         self.assertIn("npm run dev -- --mode game-dev", result.stdout)
         self.assertIn("npm run dev -- --mode community", readme)
+
+    def test_onboarding_examples(self):
+        import re
+        workspace = Path(__file__).resolve().parents[1]
+        blocks = re.findall(r"```yaml\n(.*?)\n```", (workspace / "README.md").read_text(), re.S)
+        for name in ("dev.game", "workspace.private"):
+            self.assertIn((workspace / f"examples/{name}.yaml").read_text().strip(), blocks)
+        private = workspace / "examples/dev.private.yaml"
+        shutil.copy(private, self.config)
+        result = self.query()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(re.findall(r"^\[([\w-]+)\]", result.stdout, re.M)), 12)
+        self.assertIn("--mode game-cognito", result.stdout)
+        self.assertIn("--content-only", result.stdout)
+
+        # 서비스 추가와 기본 포트 변경이 README에서 빠지지 않도록 대조한다.
+        from scripts.dev_tui import load
+        readme = (workspace / "README.md").read_text()
+        section = readme.split("### 게임 서버와 인프라", 1)[1].split("#### 첫 실행", 1)[0]
+        rows = re.findall(r"^\| ([a-z-]+) \| (없음|[0-9]+) \|", section, re.M)
+        services = load(self.root)
+        self.assertEqual(len(rows), len(services))
+        self.assertEqual(dict(rows), {name: str(spec["port"] or "없음")
+                                      for name, spec in services.items()})
+
+    def test_doctor_separates_modes_and_preserves_config(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from scripts import doctor
+
+        shutil.copytree(doctor.ROOT / "examples", self.root / "examples")
+        for name in ("slime-frontend/package-lock.json", "slime-assets/ledger/manifest.yaml",
+                     "slime-server/compose.yaml", "slime-server/scripts/dev_game.sh",
+                     "slime-server/compose.dev-db.yaml"):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        output = StringIO()
+        with (redirect_stdout(output), patch.object(doctor, "probe", return_value="v22.0.0"),
+              patch.object(shutil, "which", return_value="/bin/tool")):
+            self.config.write_text("services: [DEMO_SECRET")
+            self.assertEqual(doctor.check(self.root, "sample"), [])
+            self.assertIn("서비스 설정", doctor.check(self.root, "game"))
+            self.assertNotIn("DEMO_SECRET", output.getvalue())
+            for mode in ("game", "private"):
+                config = (self.root / f"examples/dev.{mode}.yaml").read_text()
+                self.config.write_text(config)
+                missing = doctor.check(self.root, "game")
+                self.assertEqual(bool(missing), mode == "private")
+                self.assertEqual(self.config.read_text(), config)
+            self.assertIn("slime-workflow/.local/hermes-mcp/bin/python",
+                          doctor.check(self.root, "private"))
+            self.assertFalse((self.root / ".dev-tui").exists())

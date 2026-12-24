@@ -11,3 +11,10 @@
 !/scripts/test_dev_commands.py
 !/slime.sh
 !/scripts/dev_services.py
+
+!/examples/
+/examples/*
+!/examples/dev.game.yaml
+!/examples/dev.private.yaml
+!/examples/workspace.private.yaml
+!/scripts/doctor.py

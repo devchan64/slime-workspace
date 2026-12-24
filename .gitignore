@@ -6,3 +6,6 @@
 !/scripts/
 /scripts/*
 !/scripts/workspace.py
+!/scripts/dev_tui.py
+!/scripts/test_dev_tui.py
+!/slime.sh

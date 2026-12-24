@@ -14,8 +14,11 @@ if local.is_file():
     config["repositories"].update(yaml.safe_load(local.read_text())["repositories"])
 
 parser = argparse.ArgumentParser()
-parser.add_argument("action", choices=["status", "setup"])
+parser.add_argument("action", choices=["status", "setup", "tui", "dev-status"])
 args = parser.parse_args()
+if args.action in ("tui", "dev-status"):
+    from dev_tui import main
+    sys.exit(main(root, args.action == "dev-status", config["repositories"]))
 
 
 def git(path, *args):

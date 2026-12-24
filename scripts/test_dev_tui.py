@@ -117,3 +117,76 @@ class ConsoleTest(unittest.TestCase):
         self.assertTrue(dev.unavailable("x", state, self.spec))
         self.assertTrue(dev.unavailable("r", state, self.spec))
         self.assertFalse(dev.unavailable("r", state, {"restart": ["custom"]}))
+
+    def test_asset_profile(self):
+        root = self.logs.parent
+        (root / "dev.local.yaml").write_text("services:\n  assets: {profile: assets}\n")
+        asset = dev.load(root)["assets"]
+        self.assertEqual(asset["port"], 8791)
+        self.assertEqual(asset["command"], ["./scripts/asset.sh", "dev", "start"])
+        argv = ["python", "-m", "uvicorn", "asset_service.api:ASSET_INTERNAL_API_APP"]
+        self.assertTrue(dev.matches(asset, argv))
+        self.assertFalse(dev.matches(asset, ["python", "-m", "uvicorn", "other:app"]))
+        self.assertTrue(dev.describe(({42}, set(), True), asset).startswith("API"))
+
+    def test_asset_stop_targets_owned_api_only(self):
+        from unittest.mock import patch
+        self.spec["profile"] = "assets"
+        state = ({123}, {100}, True)
+        with patch.object(dev, "snapshot", return_value={"test": state}), \
+             patch.object(dev.os, "getpgid", return_value=99) as group, \
+             patch.object(dev.os, "kill") as kill, \
+             patch.object(dev.os, "killpg", side_effect=ProcessLookupError) as probe:
+            with self.assertRaises(ValueError):
+                dev.perform("test", self.spec, "x", state, self.logs)
+            kill.assert_not_called()
+            group.return_value = 100
+            dev.perform("test", self.spec, "x", state, self.logs)
+            kill.assert_called_once_with(123, dev.signal.SIGTERM)
+            probe.assert_called_once_with(100, 0)
+            with self.assertRaises(ValueError):
+                dev.run_setup(self.logs, "test", self.spec, "d")
+
+    def test_split_backend_restart_keeps_other_watchdog(self):
+        root = self.logs.parent
+        specs = {}
+        for name, port in (("api", 59995), ("content", 59996)):
+            flag = f"--{name}-only"
+            specs[name] = dict(cwd=".", watch="scripts/dev_server.py", flags=[flag],
+                               port=port, command=[sys.executable, "scripts/dev_server.py", flag])
+        (root / "scripts").mkdir()
+        (root / "scripts/dev_server.py").write_text("import time; time.sleep(30)")
+        (root / "dev.local.yaml").write_text(yaml.safe_dump(dict(services=specs)))
+        services = dev.load(root)
+
+        def run(name, action):
+            dev.perform(name, services[name], action, dev.snapshot(services)[name], self.logs)
+
+        try:
+            run("content", "s")
+            run("api", "s")
+            for name, other in (("content", "api"), ("api", "content")):
+                before = dev.snapshot(services)
+                run(name, "r")
+                after = dev.snapshot(services)
+                self.assertEqual(after[other], before[other])
+                self.assertTrue(after[name][0] - before[name][0])
+        finally:
+            for name in services:
+                if dev.snapshot(services)[name][1]:
+                    run(name, "x")
+
+    def test_terminal_colors(self):
+        from unittest.mock import patch
+        active = ({42}, set(), True)
+        waiting = ({42}, set(), False)
+        with patch.dict(dev.os.environ, {"TERM": "xterm"}, clear=True), \
+             patch.object(sys.stdout, "isatty", return_value=True) as tty:
+            self.assertIn("\033[32m", dev.status_text(active, self.spec))
+            self.assertIn("\033[33m", dev.status_text(waiting, self.spec))
+            tty.return_value = False
+            self.assertEqual(dev.status_text(active, self.spec), dev.describe(active))
+            tty.return_value = True
+            dev.os.environ["NO_COLOR"] = "1"
+            self.assertEqual(dev.status_text(active, self.spec), dev.describe(active))
+            self.assertFalse(any(dev.palette().values()))

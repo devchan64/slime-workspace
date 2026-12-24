@@ -74,9 +74,14 @@ workspace.lock.yaml의 pending은 아직 통합 검증된 커밋 조합이 없�
 
 ### 상태 읽기
 
+터미널에서 초록색은 감시 프로세스 또는 에셋 API가 감지되고 포트도 열린 상태입니다. 노란색은 시작 대기·포트 단독 사용·확인 요청·경고를, 빨간색은 작업 실패와 로그 오류를 표시합니다. 청록색은 제목과 진행 안내에 사용합니다. 선택한 행은 `>`와 반전으로 표시합니다.
+
+`NO_COLOR=1 ./slime.sh`로 색상을 끌 수 있습니다. `./slime.sh dev-status` 결과를 파일이나 파이프로 보낼 때는 자동으로 색상을 제외합니다.
+
 | MODE | 의미 |
 |---|---|
-| `DEV` | 작업 폴더와 명령 인수가 설정에 일치하는 워치독을 감지했습니다. `WATCH PID`에서 프로세스 번호를 확인할 수 있습니다. |
+| `DEV` | 작업 폴더와 명령 인수가 설정에 일치하는 워치독을 감지했습니다. `PID`에서 프로세스 번호를 확인할 수 있습니다. |
+| `API` | 에셋 API 프로세스를 감지했습니다. 소스 워치독 집계에서 제외합니다. |
 | `WAIT` | TUI가 시작한 실행기는 있지만 워치독은 아직 감지되지 않았습니다. |
 | `OTHER` | 워치독과 TUI 실행기가 감지되지 않았지만 포트가 열려 있습니다. |
 | `OFF` | 워치독, TUI 실행기, 열린 포트가 모두 감지되지 않았습니다. |
@@ -87,9 +92,17 @@ workspace.lock.yaml의 pending은 아직 통합 검증된 커밋 조합이 없�
 tail -f .dev-tui/frontend.log
 ```
 
+### 에셋 서버 관리
+
+`dev.local.yaml`을 사용한다면 아래 예시처럼 `services`에 `assets` 항목을 추가하세요. 기본 포트는 8791입니다. 에셋 서버의 설정을 변경했다면 `profile: assets` 아래에 같은 들여쓰기로 `port`를 지정하세요.
+
+1. 최초 설치 시 `slime-assets`에서 `./scripts/asset.sh dev install`을 실행합니다. TUI에서 `assets`를 선택하고 `u → d → y`로 개발 DB와 계정을 준비합니다. 기존 환경은 마이그레이션이 필요할 때만 Setup을 실행하세요.
+2. `s`는 `./scripts/asset.sh dev start`로 DB를 시작하고 원장을 동기화한 뒤 API와 발행·전달 워커를 실행합니다. 파일 전달에는 관리 게이트웨이가 필요합니다. DB 변경과 전달 상태를 감시하며 Python 소스 변경은 `r`로 반영합니다.
+3. `x`와 기본 `r`은 TUI가 시작한 에셋 API에만 종료 신호를 보냅니다. 종료 발행을 위해 실행 그룹 종료를 최대 60초 기다립니다. 시간 초과 시 강제 종료와 재기동을 보류합니다. `l`로 발행 오류와 충돌 여부를 확인하세요. DB는 계속 실행됩니다.
+
 ### 서비스 등록과 재시작
 
-기본 목록에는 공개 프론트엔드의 Vite community 모드만 있습니다. 워크스페이스 루트에 `dev.local.yaml`을 만들면 기본 목록 전체를 대체합니다. 이 파일은 Git에서 제외됩니다. 아래 예시는 관련 저장소를 모두 갖춘 로컬 개발 환경용입니다. 사용하는 서비스만 남기고 TUI를 다시 열어 적용하세요.
+기본 목록에는 Vite community 모드가 있으며, 인접한 `slime-assets/scripts/asset.sh`가 있으면 에셋 서버도 표시합니다. 워크스페이스 루트에 `dev.local.yaml`을 만들면 기본 목록 전체를 대체합니다. 이 파일은 Git에서 제외됩니다. 아래 예시는 관련 저장소를 모두 갖춘 로컬 개발 환경용입니다. 사용하는 서비스만 남기고 TUI를 다시 열어 적용하세요.
 
 ```yaml
 services:
@@ -99,11 +112,19 @@ services:
     command: [npm, run, dev]
     watch: vite
     port: 8080
-  backend:
+  content:
     cwd: slime-server-private
     setup: [bash, scripts/backend.sh, dev, setup]
-    command: [./scripts/backend.sh, dev, start, --watch]
+    command: [./scripts/backend.sh, dev, start, --watch, --content-only]
     watch: scripts/dev_server.py
+    flags: [--content-only]
+    port: 18083
+  api:
+    cwd: slime-server-private
+    setup: [bash, scripts/backend.sh, dev, setup]
+    command: [./scripts/backend.sh, dev, start, --watch, --api-only]
+    watch: scripts/dev_server.py
+    flags: [--api-only]
     port: 18080
   gateway:
     cwd: slime-workflow
@@ -119,9 +140,11 @@ services:
     watch: gui/serve.py
     flags: [--watch]
     port: 8770
+  assets:
+    profile: assets
 ```
 
-- `cwd`는 워크스페이스 기준 작업 폴더입니다. `command`에는 포그라운드 실행 명령을 적습니다. 위 구성에서 `backend`는 게임 API·worker·관리 API를 함께 재시작합니다.
+- `cwd`는 워크스페이스 기준 작업 폴더입니다. `command`에는 포그라운드 실행 명령을 적습니다. 위 구성에서 `content`(18083)는 콘텐츠 편집 API와 원장 발행 워커를, `api`(18080)는 게임 API와 게임 worker를 관리합니다. 같은 DB와 Setup을 공유합니다. 최초 실행은 `content`의 동기화가 끝난 뒤 `api`를 시작하세요. 새 원장 세대를 게임에 반영하려면 `api`를 재시작하세요.
 - `watch`는 워치독 스크립트 경로의 끝부분입니다. `flags`를 지정하면 해당 인수가 모두 있어야 `DEV`로 표시합니다. 게이트웨이와 GUI는 각각 `--watch`로 실행하세요.
 - `OWN`이 `TUI`인 서비스는 `x`로 종료할 수 있습니다. 기본적으로 `r`은 해당 실행 그룹에 SIGTERM을 보내고 종료를 확인한 뒤 `command`를 다시 실행합니다. 다른 터미널에서 시작한 서비스는 기본적으로 조회만 가능합니다.
 

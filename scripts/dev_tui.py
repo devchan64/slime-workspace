@@ -17,15 +17,29 @@ from concurrent.futures import ThreadPoolExecutor
 import yaml
 
 
+def asset_profile():
+    return dict(cwd="slime-assets", port=8791,
+                command=["./scripts/asset.sh", "dev", "start"],
+                setup=["./scripts/asset.sh", "dev", "setup"],
+                watch="asset_service.api:ASSET_INTERNAL_API_APP",
+                flags=["-m", "uvicorn"])
+
+
 def load(root):
     path = root / "dev.local.yaml"
     services = yaml.safe_load(path.read_text())["services"] if path.exists() else {
         "frontend": dict(cwd="slime-frontend", command=["npm", "run", "dev", "--", "--mode", "community"],
                          setup=["npm", "ci"], watch="vite", port=8080)
     }
+    if not path.exists() and (root / "slime-assets/scripts/asset.sh").is_file():
+        services["assets"] = {"profile": "assets"}
     if not isinstance(services, dict) or not services:
         raise ValueError("services 목록을 확인하세요")
     for name, spec in services.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"{name} 서비스 설정 오류")
+        if spec.get("profile") == "assets":
+            services[name] = spec = {**asset_profile(), **spec}
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
             raise ValueError("서비스 이름 오류")
         for key in ("command", "flags", "restart", "setup"):
@@ -89,9 +103,11 @@ def snapshot(services):
             for name, (watch, owners) in processes(services).items()}
 
 
-def describe(state):
+def describe(state, spec=None):
     watch, owners, opened = state
     mode = "DEV" if watch else "WAIT" if owners else "OTHER" if opened else "OFF"
+    if watch and spec and spec.get("profile") == "assets":
+        mode = "API"
     pids = ",".join(map(str, sorted(watch))) or "-"
     return f"{mode:6} {'OPEN' if opened else '----'}  {'TUI' if owners else '---'}  {pids}"
 
@@ -113,8 +129,20 @@ def perform(name, spec, action, expected, logs):
             if len(owners) != 1:
                 raise ValueError("TUI가 시작한 서비스만 종료 가능")
             pid = next(iter(owners))
-            os.killpg(pid, signal.SIGTERM)
-            for _ in range(150):
+            split_backend = spec["watch"] == "scripts/dev_server.py" and any(
+                flag in spec.get("flags", []) for flag in ("--api-only", "--content-only"))
+            if spec.get("profile") == "assets" or split_backend:
+                # 백엔드 감시기가 별도 세션의 자식들을 정리할 때 로그 파이프를 유지한다.
+                # asset.sh forwards TERM on exit. Signal only its API to avoid
+                # interrupting publication with a second termination signal.
+                if len(watch) != 1 or os.getpgid(next(iter(watch))) != pid:
+                    raise ValueError("관리 대상 프로세스를 확인할 수 없습니다. 로그를 확인하세요.")
+                os.kill(next(iter(watch)), signal.SIGTERM)
+                timeout = 60
+            else:
+                os.killpg(pid, signal.SIGTERM)
+                timeout = 15
+            for _ in range(timeout * 10):
                 time.sleep(.1)
                 try:
                     os.killpg(pid, 0)
@@ -148,7 +176,7 @@ def help_lines(name, spec, width):
         "  q 목록에서 화면만 닫기 (서비스 유지)",
         "",
         "상태",
-        "  DEV    워치독 감지. WATCH PID는 감시 프로세스 번호",
+        "  DEV    워치독 감지. PID는 감시 프로세스 번호",
         "  WAIT   TUI 실행기만 감지. 오래 걸리면 로그 확인",
         "  OTHER  포트만 열림. 기존 프로세스 확인 후 시작",
         "  OFF    실행기와 워치독 미감지, 포트 닫힘",
@@ -164,6 +192,10 @@ def help_lines(name, spec, width):
     ]
     if spec.get("restart"):
         entries.append("  사용자 지정 재시작은 소유 여부와 관계없이 실행됩니다.")
+    if spec.get("profile") == "assets":
+        entries[0:0] = ["API  에셋 API 감지 · DB 변경 및 전달 상태 감시",
+                        "파일 전달에는 게이트웨이가 필요합니다.",
+                        "종료 발행을 최대 60초 기다립니다. DB는 계속 실행됩니다.", ""]
     yield from wrap_rows(entries, width)
 
 
@@ -186,6 +218,8 @@ def run_setup(logs, name, spec, target):
         command = [sys.executable, "-u", "scripts/workspace.py", "setup"]
         cwd, filename = root, "workspace.setup.log"
     else:
+        if spec.get("profile") == "assets" and any(snapshot({name: spec})[name]):
+            raise ValueError("에셋 API와 실행기를 먼저 종료하세요.")
         command = spec["setup"]
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
     with (logs / filename).open("ab") as log:
@@ -207,6 +241,8 @@ def setup_lines(root, repositories, name, spec):
     yield ""
     yield f"d  {name} 개발 환경 준비"
     yield "   " + (shlex.join(spec["setup"]) if spec.get("setup") else "setup 명령 미등록")
+    if spec.get("profile") == "assets":
+        yield "   최초 설치는 slime-assets에서 ./scripts/asset.sh dev install"
     yield "   의존성 또는 DB가 변경될 수 있습니다. 관련 서비스를 종료하세요."
 
 
@@ -236,7 +272,52 @@ def unavailable(action, state, spec):
     return ""
 
 
+TONES = {"title": curses.COLOR_CYAN, "ok": curses.COLOR_GREEN,
+         "warning": curses.COLOR_YELLOW, "error": curses.COLOR_RED}
+
+
+def colors_enabled():
+    return "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+def palette():
+    plain = dict.fromkeys(TONES, 0)
+    if not colors_enabled():
+        return plain
+    try:
+        if not curses.has_colors():
+            return plain
+        curses.use_default_colors()
+        styles = {}
+        for number, (tone, color) in enumerate(TONES.items(), 1):
+            curses.init_pair(number, color, -1)
+            styles[tone] = curses.color_pair(number)
+        return styles
+    except curses.error:
+        return plain
+
+
+def status_tone(state):
+    watch, owners, opened = state
+    if watch and opened:
+        return "ok"
+    if watch or owners or opened:
+        return "warning"
+    return None
+
+
+def status_text(state, spec):
+    value = describe(state, spec)
+    tone = status_tone(state)
+    if not tone or not sys.stdout.isatty() or not colors_enabled():
+        return value
+    code = 32 if tone == "ok" else 33
+    return f"\033[{code}m{value}\033[0m"
+
+
 def console(screen, services, logs, repositories=()):
+    colors = palette()
+    message_style = 0
     screen.timeout(200)
     try:
         curses.curs_set(0)
@@ -259,8 +340,11 @@ def console(screen, services, logs, repositories=()):
         while True:
             if job and job.done():
                 try:
-                    message = f"{job_label}  {job.result()}"
+                    result = job.result()
+                    message_style = colors["error" if result.startswith("실패") else "ok"]
+                    message = f"{job_label}  {result}"
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    message_style = colors["error"]
                     message = f"{job_label}  {error}"
                 job = None
                 refresh = 0
@@ -309,10 +393,15 @@ def console(screen, services, logs, repositories=()):
                 limit = max(0, len(lines) - size)
                 offset = min(offset, limit)
                 label = filename if panel == "로그" else name
-                line(0, f" {panel}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD)
+                line(0, f" {panel}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
                 for y, row in enumerate(lines[offset:offset + size], 2):
-                    line(y, row)
-                line(height - 1, footer, curses.A_REVERSE)
+                    style = 0
+                    if panel == "로그" and re.search(r"\b(error|failed|fatal|exception)\b|실패|오류", row, re.I):
+                        style = colors["error"] | curses.A_BOLD
+                    elif panel == "로그" and re.search(r"\b(warn|warning)\b|경고", row, re.I):
+                        style = colors["warning"]
+                    line(y, row, style)
+                line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = screen.getch()
                 if panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))):
                     target = "워크스페이스" if key == ord("w") else name
@@ -332,33 +421,38 @@ def console(screen, services, logs, repositories=()):
                     follow = False
                 continue
 
-            count = sum(bool(state[0]) for state in states.values())
-            line(0, f" SLIME   DEV {count}/{len(names)}   {updated}   2s", curses.A_BOLD)
+            watchdogs = [key for key in names if services[key].get("profile") != "assets"]
+            count = sum(bool(states[key][0]) for key in watchdogs)
+            line(0, f" SLIME   DEV {count}/{len(watchdogs)}   {updated}   2s", curses.A_BOLD | colors["title"])
             wide = width >= 56
-            line(1, "   SERVICE            PORT  MODE   TCP   OWN  WATCH PID" if wide else "   SERVICE      PORT  MODE   TCP")
+            line(1, "   SERVICE            PORT  MODE   TCP   OWN  PID" if wide else "   SERVICE      PORT  MODE   TCP", colors["title"])
             rows = max(1, height - 9)
             start = index // rows * rows
             for i, key in enumerate(names[start:start + rows], start):
                 mark = ">" if i == index else " "
                 length = 17 if wide else 11
-                status = describe(states[key])
+                status = describe(states[key], services[key])
                 if not wide:
                     status = status[:11]
-                line(2 + i - start, f" {mark} {key[:length]:{length}} {services[key]['port']:5}  {status}",
-                     curses.A_REVERSE if i == index else 0)
+                tone = status_tone(states[key])
+                style = colors[tone] if tone else 0
+                if i == index:
+                    style |= curses.A_REVERSE | curses.A_BOLD
+                line(2 + i - start, f" {mark} {key[:length]:{length}} {services[key]['port']:5}  {status}", style)
             detail = shlex.join(spec["restart"]) if spec.get("restart") else "종료 후 시작"
-            line(height - 7, f" {index + 1}/{len(names)}  {name}   {describe(states[name])}", curses.A_BOLD)
+            line(height - 7, f" {index + 1}/{len(names)}  {name}   {describe(states[name], spec)}", curses.A_BOLD | colors["title"])
             line(height - 6, " 시작    " + shlex.join(spec["command"]))
             line(height - 5, " 재시작  " + detail)
             if job:
                 message = f"{job_label} 진행 중  {int(time.monotonic() - started)}초   l 로그"
-            line(height - 3, message or " ↑↓ 서비스 선택   2초마다 상태 갱신", curses.A_BOLD)
+            style = colors["warning"] if pending else colors["title"] if job else message_style
+            line(height - 3, message or " ↑↓ 서비스 선택   2초마다 상태 갱신", curses.A_BOLD | (style if message else 0))
             if pending:
-                line(height - 2, " y 실행   그 외 취소", curses.A_REVERSE)
+                line(height - 2, " y 실행   그 외 취소", curses.A_REVERSE | colors["warning"])
             elif not job:
                 line(height - 2, " s 시작  r 재시작  x 종료  u Setup")
             footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
-            line(height - 1, footer + ("  Space 새로고침" if wide else ""), curses.A_REVERSE)
+            line(height - 1, footer + ("  Space 새로고침" if wide else ""), curses.A_REVERSE | colors["title"])
             key = screen.getch()
             if key in (-1, curses.KEY_RESIZE):
                 continue
@@ -366,6 +460,7 @@ def console(screen, services, logs, repositories=()):
             if pending:
                 action, expected = pending
                 pending = None
+                message_style = 0
                 message = "취소됨"
                 if char == "y":
                     started = time.monotonic()
@@ -390,11 +485,15 @@ def console(screen, services, logs, repositories=()):
                     message = ""
                 index = (index + (-1 if key in (curses.KEY_UP, ord("k")) else 1)) % len(names)
             elif char in actions and not job:
+                message_style = colors["warning"]
                 message = unavailable(char, states[name], spec)
                 if message:
                     continue
                 pending = char, states[name]
                 message = f"{name} {actions[char]}? [y/N]"
+                if spec.get("profile") == "assets":
+                    note = {"x": "종료 발행", "s": "원장 동기화", "r": "발행 후 동기화"}
+                    message = f"{name} {actions[char]} · {note[char]}? [y/N]"
             elif char == " ":
                 refresh = 0
 
@@ -403,9 +502,9 @@ def main(root, status, repositories):
     try:
         services = load(root)
         if status:
-            print("SERVICE            PORT  MODE   TCP   OWN  WATCH PID")
+            print("SERVICE            PORT  MODE   TCP   OWN  PID")
             for name, state in snapshot(services).items():
-                print(f"{name:17} {services[name]['port']:5}  {describe(state)}")
+                print(f"{name:17} {services[name]['port']:5}  {status_text(state, services[name])}")
             return 0
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise ValueError("대화형 터미널에서 실행하세요")

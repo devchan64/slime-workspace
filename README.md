@@ -19,7 +19,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도�
 |---|---|---|
 | 샘플 게임을 처음 플레이 | `./slime.sh doctor sample` | [SQLite 샘플](#공개-sqlite-샘플)에서 계정 생성 |
 | 자체 계정으로 게임 개발 | `./slime.sh doctor game` | [PostgreSQL 최소 설정](#postgresql-자체-계정용-최소-설정)과 서비스 4개 준비 |
-| 관리 GUI와 맵 편집기 실행 | [slime-workflow 시작하기](https://github.com/devchan64/slime-workflow#시작하기) 1~3단계에서 관리 도구와 렌더러를 설치하고 GUI 빌드와 에셋 연결 완료 | 루트에서 `(cd slime-workflow && . .venv/bin/activate && ./scripts/workflow.sh start)` 실행 후 4단계에 따라 확인 |
+| 관리 GUI와 맵 편집기 실행 | [관리 도구 설치와 기동](#관리-도구-설치와-기동) | TUI에서 gui 일괄 시작으로 gateway와 gui 기동 |
 
 `doctor`는 선택한 경로에 필요한 도구와 파일을 읽고 Docker 연결을 확인합니다. 설치하거나 서비스를 시작하지 않습니다. `[필요]`가 있으면 안내된 절차를 마친 뒤 다시 실행하세요. 이 검사는 파일 존재 여부와 모드 등 사전 조건만 확인합니다. 기동 후에는 SQLite 샘플은 서버 폴더의 `docker compose ps`, TUI 서비스는 루트의 `./slime.sh dev-status`로 확인하세요.
 
@@ -70,6 +70,83 @@ python3 -c 'from yaml import CSafeLoader'
 (cd slime-server && docker compose up -d)
 (cd slime-frontend && npm run dev -- --mode community)
 ```
+
+## 관리 도구 설치와 기동
+
+[공통 설치](#시작하기) 후 Linux에서 Bash, curl, Python 3.12 이상과 venv·pip, Node.js 22, npm을 준비하세요. 8770~8773 포트가 비어 있어야 합니다. 파일 조회용 관리 화면에는 게임 서버, 에셋 DB, 별도 연결 파일이나 GPU가 필요 없습니다.
+
+GUI는 첫 기동 때 프론트엔드 검수 빌드(`npm run build:review`)를 자동 실행합니다. 이때 `logrotate`와 `flock`이 필요합니다. 아래 명령을 **TUI를 실행할 셸에서** 먼저 확인하세요. 설치되어 있어도 일반 사용자 PATH에 `/usr/sbin`이 없으면 검수 빌드가 실패합니다.
+
+```bash
+export PATH="$PATH:/usr/sbin:/sbin"
+command -v logrotate && command -v flock
+```
+
+두 경로가 모두 출력되지 않으면 Ubuntu·Debian에서 `sudo apt-get update && sudo apt-get install logrotate util-linux`를 실행한 뒤 다시 확인하세요. 설치와 기동은 일반 사용자로 진행합니다.
+
+### 1. 관리 환경 설치
+
+워크스페이스 루트에서 Bash로 시작합니다. 아래 설치와 빌드는 같은 터미널에서 순서대로 실행하세요. TUI에서 gateway 또는 gui의 Setup은 첫 번째 setup 명령만 실행합니다. 게이트웨이와 함께 시작하는 Agent Hub에는 hermes-mcp 설치도 필요합니다.
+
+```bash
+cd slime-workflow
+./scripts/workflow.sh setup --scope management
+./scripts/workflow.sh setup --scope hermes-mcp
+. .venv/bin/activate
+python3 -c 'from yaml import CSafeLoader'
+npm ci --prefix ../slime-frontend
+```
+
+### 2. 필드와 전투 렌더러 설치
+
+채택된 렌더러와 해시가 일치하도록 두 저장소의 지정 커밋을 별도 디렉터리에 추출해 빌드합니다. 전체 Git 이력이 필요합니다. 렌더러 버전이 바뀌었거나 배포본이 있으면 [렌더러 설치 안내](https://github.com/devchan64/slime-workflow#2-렌더러-설치)에서 해당 버전의 절차를 따르세요.
+
+```bash
+(
+  set -eo pipefail
+  . .venv/bin/activate
+  mkdir -p .tmp
+  build_root=$(mktemp -d "$PWD/.tmp/renderer.XXXXXXXX")
+  mkdir "$build_root/slime-frontend" "$build_root/slime-assets"
+  git -C ../slime-frontend archive b23e066cde6ffff60156885850768882566ff5d0 | tar -xf - -C "$build_root/slime-frontend"
+  git -C ../slime-assets archive e7d9f83ee6fc1cea2235a6c64659b4c86b932b00 | tar -xf - -C "$build_root/slime-assets"
+  npm ci --prefix "$build_root/slime-frontend"
+  npm --prefix "$build_root/slime-frontend" run build:field-renderer
+  npm --prefix "$build_root/slime-frontend" run build:battle-renderer
+  SLIME_RENDERER_RELEASE_PATH="$build_root/slime-frontend/.tmp" ./scripts/workflow.sh setup --scope renderer
+)
+```
+
+### 3. GUI 빌드와 기동
+
+```bash
+npm ci --prefix gui
+npm run build --prefix gui
+./scripts/workflow.sh doctor
+deactivate
+cd ..
+./slime.sh dev-commands
+./slime.sh
+```
+
+`doctor` 결과에서 `management_python`, `management_ui_python`, `frontend_source`, `hermes_mcp`가 모두 `present`인지 확인하세요. 이미지 생성 패키지나 모델의 누락은 관리 화면 기동을 막지 않습니다. Docker에 연결하지 않은 환경에서 DB 행에 `DOCKER?`가 표시되어도 관리 도구만 실행할 수 있습니다.
+
+1. 목록에 `gateway`와 `gui`가 보이는지 확인하세요. 없다면 `slime-workflow/scripts/workflow.sh`가 있는지, `dev.local.yaml`이 기본 목록을 교체했는지 확인하세요. PostgreSQL 최소 설정은 게임 서비스 4개만 표시합니다.
+2. 공개 기본 목록에서 `c`로 선택을 해제하고 `gui` 행에서 `m → s`를 누르세요. `gateway → gui` 순서를 확인하고 `y`로 시작합니다. 개별 시작은 선택을 해제한 뒤 gateway에서 `s → y`를 누르고 준비된 뒤 gui에서 반복합니다.
+3. 두 서비스가 모두 `READY`가 될 때까지 기다리세요. 첫 빌드 중에는 포트가 열려도 `NO REPLY`가 표시될 수 있습니다. GUI는 검수 번들을 빌드한 뒤 에셋을 준비하므로 몇 분이 걸릴 수 있습니다. `l`에서 `frontend-review/heartbeat`의 처리 수가 증가하면 계속 기다리세요. 일괄 시작 시 GUI 준비 대기는 최대 600초입니다. 시간 초과 시 중복 실행하지 말고 `l`로 GUI 로그와 `slime-frontend/.local/logs/build_ui_review-*.log`를 확인하세요.
+
+`dev.local.yaml`은 기본 설정을 대체합니다. 기존 설정에서 같은 동작을 원하면 `gui`에 `requires: [gateway]`, `healthcheck: /management/gui-health`, `timeout: 600`을 지정하세요. 다른 필수 서비스가 있다면 기존 목록에 `gateway`를 추가하세요. `after`에만 등록한 서비스는 함께 선택할 때만 순서에 반영됩니다.
+
+다른 터미널의 워크스페이스 루트에서 아래 명령을 실행하세요. 처음 두 HTTP 검사는 TUI의 서비스 준비 상태를 확인합니다. 마지막 검사는 GUI의 리디렉션을 따라 실제 관리 화면이 제공되는지 별도로 확인합니다. 세 응답이 모두 200이면 [관리 화면](http://127.0.0.1:8770/)을 엽니다.
+
+```sh
+./slime.sh dev-status
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8771/management/health
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8770/management/gui-health
+curl -fsSL -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8770/
+```
+
+종료할 때는 Esc로 목록에 돌아와 `gui` 행에서 `g → x`를 누르고 `gui → gateway` 두 서비스만 표시되는지 확인한 뒤 `y`를 누르세요. `q`는 TUI만 닫습니다. 다음에는 새 셸에서 위 PATH와 두 명령을 확인하고 루트에서 `./slime.sh`를 열어 1~3번을 반복하세요.
 
 ## 개발 서비스 선택하기
 
@@ -246,6 +323,8 @@ tail -f .dev-tui/frontend.log
 | frontend | 8080 | 게임 클라이언트 |
 | asset-db | 25432 | 선택형 에셋 PostgreSQL |
 | assets | 8791 | 선택형 에셋 API |
+| gateway | 8771 | 관리 명령 게이트웨이 |
+| gui | 8770 | 관리 화면과 맵 편집기 |
 
 실제 목록은 `./slime.sh dev-commands`에서 확인합니다. `DOC`는 Docker가 관리하는 서비스입니다. 선택 표시 없이 `s`를 누르면 현재 서비스만 시작합니다. `m`, `g`, `a`로 선택한 뒤 `s`를 누르면 필수 의존성을 계획에 포함합니다.
 
@@ -267,7 +346,7 @@ tail -f .dev-tui/frontend.log
 
 ### 서비스 등록과 재시작
 
-기본 목록은 인접한 공개 저장소에 따라 게임 DB와 서버, 에셋 DB와 서버, 프론트엔드를 표시합니다. 워크스페이스의 `dev.local.yaml`은 기본 목록을 대체하는 Git 제외 파일입니다.
+기본 목록은 인접한 공개 저장소에 따라 게임 DB와 서버, 에셋 DB와 서버, 관리 게이트웨이와 GUI, 프론트엔드를 표시합니다. 워크스페이스의 `dev.local.yaml`은 기본 목록을 대체하는 Git 제외 파일입니다.
 
 - `cwd`는 워크스페이스 기준 작업 폴더입니다. `command`에는 포그라운드 명령을 적습니다. `requires`는 먼저 준비할 서비스 이름 목록입니다.
 - `after`는 일괄 작업에 함께 포함된 서비스 사이의 순서만 지정합니다. 게임 개발 설정에서 `frontend`를 일괄 시작하면 `requires`에 명시한 `api`가 포함됩니다. `api`의 `after`에만 있는 `worker`는 자동 추가되지 않습니다. 개별 시작·종료 조건에도 영향을 주지 않습니다.
@@ -315,6 +394,8 @@ i와 Setup 화면에 준비 조건과 대기 제한 시간을 표시합니다. t
 |---|---|---|
 | Compose 인프라 | docker | RUNNING, TCP 연결, HEALTHY |
 | 게임 worker | process | 동일 감시 PID 집합을 두 번 연속 확인 |
+| gateway | /management/health | 감시 프로세스, TCP 연결, HTTP 200 |
+| gui | /management/gui-health | 감시 프로세스, TCP 연결, HTTP 200 |
 | 게임 API | /readyz | 감시 프로세스, TCP 연결, HTTP 200 |
 | game-dev 프론트엔드 | game-login | Vite 실행 모드와 자체 계정 로그인 경로 확인 |
 | 에셋·기타 프론트엔드 | tcp | 감시 프로세스와 TCP 연결 |

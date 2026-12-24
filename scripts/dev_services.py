@@ -32,6 +32,18 @@ def defaults(root):
                          "api":{"profile":"game-api", "after":["worker"]}})
     if (root / "slime-assets/scripts/asset.sh").is_file():
         services.update({"asset-db":{"profile":"asset-db"}, "assets":{"profile":"assets", "requires":["asset-db"]}})
+    if (root / "slime-workflow/scripts/workflow.sh").is_file():
+        for name, watch, port, health in (
+            ("gateway", "gateway/server.py", 8771, "/management/health"),
+            ("gui", "gui/serve.py", 8770, "/management/gui-health"),
+        ):
+            services[name] = dict(
+                cwd="slime-workflow", port=port, watch=watch, flags=["--watch"],
+                setup=["./scripts/workflow.sh", "setup", "--scope", "management"],
+                command=["./scripts/workflow.sh", name, "--watch"], healthcheck=health,
+            )
+        # First startup also builds the frontend review bundle under the watcher.
+        services["gui"].update(requires=["gateway"], timeout=600)
     services["frontend"] = dict(cwd="slime-frontend", command=["npm", "run", "dev", "--", "--mode", "community"],
                                 setup=["npm", "ci"], watch="vite", port=8080)
     if "api" in services:

@@ -114,6 +114,50 @@ class DevCommandsTest(unittest.TestCase):
         self.assertIn("npm run dev -- --mode game-dev", result.stdout)
         self.assertIn("npm run dev -- --mode community", readme)
 
+    def test_workflow_without_game_or_asset_services(self):
+        from scripts.dev_tui import load
+        script = self.root / "slime-workflow/scripts/workflow.sh"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        services = load(self.root)
+        self.assertEqual(dev_services.batch_steps(services, "gui"), (("gateway",), ("gui",)))
+        self.assertEqual(dev_services.batch_steps(services, ["gateway", "gui"], stop=True),
+                         (("gui",), ("gateway",)))
+        result = self.query()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, health in (("gateway", "/management/health"), ("gui", "/management/gui-health")):
+            if name == "gui":
+                self.assertEqual(services[name]["timeout"], 600)
+            self.assertEqual(services[name]["healthcheck"], health)
+            self.assertIn(f"[{name}] slime-workflow", result.stdout)
+            self.assertIn(f"./scripts/workflow.sh {name} --watch", result.stdout)
+
+    def test_local_gui_requires_healthy_gateway(self):
+        from unittest.mock import patch
+        from scripts import dev_tui
+        services = {
+            "gateway": dict(self.spec, port=8771, healthcheck="/management/health"),
+            "gui": dict(self.spec, port=8770, requires=["gateway"], after=["api"],
+                        healthcheck="/management/gui-health", timeout=600),
+            "api": self.spec,
+        }
+        self.config.write_text(yaml.safe_dump({"services": services}))
+        specs = dev_tui.load(self.root)
+        self.assertEqual(dev_services.batch_steps(specs, "gui"), (("gateway",), ("gui",)))
+        self.assertEqual(dev_services.batch_steps(specs, stop=True)[0], ("gui",))
+        states = dict.fromkeys(specs, ({1}, {1}, True))
+        with patch.object(dev_services, "readiness", return_value="HTTP 503") as check:
+            reason, _ = dev_services.dependency_notice("gui", "s", specs, states)
+            self.assertIn("gateway", reason)
+            self.assertIn("503", reason)
+            check.assert_called_once_with(8771, "/management/health", timeout=.35)
+            self.assertFalse(dev_services.probe(specs["gui"], states["gui"]).ready)
+            check.assert_called_with(8770, "/management/gui-health", timeout=.35)
+            check.return_value = "READY"
+            self.assertTrue(dev_services.probe(specs["gui"], states["gui"]).ready)
+        with self.assertRaisesRegex(ValueError, "gateway 보호"):
+            dev_tui.batch_plan(specs, states, ["gateway"], stop=True)
+
     def test_onboarding_examples(self):
         import re
         workspace = Path(__file__).resolve().parents[1]
@@ -126,7 +170,8 @@ class DevCommandsTest(unittest.TestCase):
         readme = (workspace / "README.md").read_text()
         section = readme.split("### 게임 서버와 인프라", 1)[1].split("#### 첫 실행", 1)[0]
         rows = re.findall(r"^\| ([a-z-]+) \| (없음|[0-9]+) \|", section, re.M)
-        for file in ("slime-server/compose.dev-db.yaml", "slime-assets/scripts/asset.sh"):
+        for file in ("slime-server/compose.dev-db.yaml", "slime-assets/scripts/asset.sh",
+                     "slime-workflow/scripts/workflow.sh"):
             path = self.root / file
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()

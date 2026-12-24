@@ -163,3 +163,22 @@ class DevCommandsTest(unittest.TestCase):
                 self.assertEqual(self.config.read_text(), current)
             self.assertIn("로컬 점검 목록", doctor.check(self.root, "private"))
             self.assertFalse((self.root / ".dev-tui").exists())
+
+
+class ShellCommandCaseTest(unittest.TestCase):
+    def test_command_and_doctor_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(Path(__file__).resolve().parents[1] / "slime.sh", root)
+            (root / "scripts").mkdir()
+            for script in ("workspace.py", "doctor.py"):
+                (root / "scripts" / script).write_text("import sys; print(*sys.argv)")
+
+            def run(*args):
+                return subprocess.check_output(["./slime.sh", *args], cwd=root, text=True).strip()
+
+            self.assertEqual(run(), "scripts/workspace.py tui")
+            self.assertEqual(run("--HELP"), run("HeLp"))
+            self.assertEqual(run("DeV-CoMmAnDs"), "scripts/workspace.py dev-commands")
+            self.assertEqual(run("DOCTOR", "GaMe"), "scripts/doctor.py game")
+            self.assertEqual(run("DoCtOr"), "scripts/doctor.py")

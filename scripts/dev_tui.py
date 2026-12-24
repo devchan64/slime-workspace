@@ -457,8 +457,8 @@ def help_lines(name, spec, width):
         restart = infra.display_command(infra.compose(spec, "restart"))
     entries = [
         "조작",
-        "  m 선택 전환  g 현재 그룹 선택  A 전체 선택  C 해제",
-        "  S 시작 계획  X 종료 계획  미선택 시 현재 서비스 기준",
+        "  m 선택 전환  g 그룹 선택  a 전체 선택·해제  c 해제",
+        "  대소문자 구분 없음 · 선택 표시가 있으면 s/x로 일괄 계획 열기",
         "  y 계획 실행  c 중단 요청  b 진행 기록  t 이전 대상 다시 계획",
         "  STEP 전체 시작 단계  * 일괄 선택  Space 새로고침",
         "  i 생성 순서 · 선행 조건 · 연결 서비스 · 차단 사유",
@@ -819,6 +819,12 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
     return "완료"
 
 
+def read_key(screen):
+    key = screen.getch()
+    # Keep curses function keys, resize events and timeout values unchanged.
+    return key + 32 if ord("A") <= key <= ord("Z") else key
+
+
 def console(screen, services, logs, repositories=()):
     colors = palette()
     message_style = 0
@@ -904,7 +910,7 @@ def console(screen, services, logs, repositories=()):
             if height < 10 or width < 36:
                 line(0, "최소 36열 × 10행 필요")
                 line(1, "q 닫기")
-                key = screen.getch()
+                key = read_key(screen)
                 if key == ord("c") and cancel is not None:
                     cancel.set()
                 if key == ord("q") and not job:
@@ -958,7 +964,7 @@ def console(screen, services, logs, repositories=()):
                         style = colors["warning"]
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
-                key = screen.getch()
+                key = read_key(screen)
                 if panel == "일괄 계획" and key == ord("y") and plan and not job:
                     cancel = Event()
                     progress = []
@@ -1112,16 +1118,23 @@ def console(screen, services, logs, repositories=()):
                         prompt += " · 자식 종료 가능"
                 line(height - 2, prompt, curses.A_REVERSE | colors["warning"])
             elif not job:
-                line(height - 2, " x 개별 종료   ← 서비스로" if selected else " s 시작  r 재시작  x 종료  u Setup")
+                if selected:
+                    controls = " x 개별 종료   ← 서비스로"
+                elif marked:
+                    controls = f" s 시작계획  x 종료계획  c 해제  ({len(marked)}개)"
+                else:
+                    controls = " s 시작  r 재시작  x 종료  u Setup"
+                line(height - 2, controls)
             if cancel is not None:
                 line(height - 2, " b 진행 보기  c 중단 요청")
             footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
             if not job:
-                footer = " S 시작계획 X 종료계획 m 선택 ? 도움말 q 닫기" if wide else " S 시작 X 종료 m 선택 ? 도움말"
-                if width >= 74:
-                    footer += "  g 그룹 A 전체 l 로그"
+                toggle = "전체해제" if len(marked) == len(names) else "전체선택"
+                footer = f" a {toggle}  m 선택  g 그룹  q 닫기"
+                if wide:
+                    footer += "  ? 도움말  l 로그"
             line(height - 1, footer, curses.A_REVERSE | colors["title"])
-            key = screen.getch()
+            key = read_key(screen)
             if key in (-1, curses.KEY_RESIZE):
                 continue
             char = chr(key) if 0 <= key < 256 else ""
@@ -1151,20 +1164,23 @@ def console(screen, services, logs, repositories=()):
             if char == "b" and progress:
                 panel, follow, offset = "일괄 진행", True, 0
                 continue
-            if not job and char in ("m", "g", "A", "C", "S", "X", "t"):
+            if not job and char in ("a", "c"):
+                marked = set(names) if char == "a" and len(marked) < len(names) else set()
+                message = ""
+                continue
+            if not job and marked and not selected and char in ("s", "x"):
+                open_plan(marked, char == "x")
+                continue
+            if not job and char in ("m", "g", "t"):
                 if char == "t":
                     if batch_request:
                         open_plan(*batch_request)
                 elif selected:
                     message = "상위 서비스에서 일괄 작업을 선택하세요."
-                elif char in ("S", "X"):
-                    open_plan(marked or [name], char == "X")
                 elif char == "m":
                     marked.symmetric_difference_update([name])
                 elif char == "g":
                     marked = {k for k in names if services[k]["group"] == spec["group"]}
-                else:
-                    marked = set(names) if char == "A" else set()
                 continue
             if char in ("?", "h", "l", "i") or (char == "u" and not job):
                 panel = {"u": "Setup", "l": "로그", "i": "의존성"}.get(char, "도움말")

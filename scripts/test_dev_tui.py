@@ -822,7 +822,7 @@ class BatchTest(unittest.TestCase):
         services = dev.load(self.root)
         screen = Mock()
         screen.getmaxyx.return_value = (18, 105)
-        keys = iter("ASy")
+        keys = iter("asY")
         rows = []
         screen.addnstr.side_effect = lambda y, x, text, *args: rows.append(text)
         deadline = time.monotonic() + 4
@@ -876,3 +876,27 @@ class BatchTest(unittest.TestCase):
         self.assertIn("worker 이후", " ".join(dev.batch_lines(plan, self.services, False)))
         plan = dev.batch_plan(self.services, self.states, stop=True)
         self.assertNotIn("시작 순서", " ".join(dev.batch_lines(plan, self.services, True)))
+
+    def test_case_insensitive_selection_toggle(self):
+        from unittest.mock import Mock, patch
+        config = {name: dict(cwd=".", command=["app"], watch=name, port=port)
+                  for port, name in enumerate(("one", "two"), 45501)}
+        (self.root / "dev.local.yaml").write_text(yaml.safe_dump({"services": config}))
+        services = dev.load(self.root)
+        states = dict.fromkeys(services, self.off)
+        for sequence in ("masqxqasnq", "MASQXQASNQ", "mAsQXqaSnQ"):
+            with self.subTest(sequence=sequence):
+                screen = Mock()
+                screen.getmaxyx.return_value = (24, 100)
+                screen.getch.side_effect = map(ord, sequence)
+                with patch.object(dev, "inspect_services", return_value=(states, {}, {})), \
+                     patch.object(dev, "snapshot", return_value=states), \
+                     patch.object(dev, "perform") as perform:
+                    dev.console(screen, services, self.logs)
+                    perform.assert_not_called()
+                rows = [c.args[2] for c in screen.addnstr.call_args_list]
+                self.assertTrue(any("선택 1 " in row for row in rows))
+                self.assertTrue(any("선택 2 " in row for row in rows))
+                self.assertTrue(any("전체해제" in row for row in rows))
+                self.assertEqual(sum("일괄 계획  /" in row for row in rows), 2)
+                self.assertTrue(any("one 시작?" in row for row in rows))

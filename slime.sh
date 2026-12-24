@@ -7,10 +7,19 @@ if [ -x .venv/bin/python ]; then
     export PATH
 fi
 
-case ${1-} in
+lower_command() {
+    printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+if [ "$#" -eq 0 ]; then
+    set -- tui
+fi
+action=$(lower_command "$1")
+shift
+case $action in
     -h|--help|help)
         cat <<'HELP'
-사용법  ./slime.sh [명령]
+사용법  ./slime.sh [명령]  (영문 대소문자 구분 없음)
   doctor [sample|game]  설치 준비 확인 (기본 sample)
   tui         개발 서비스 관리 화면 (기본)
   dev-commands  현재 설정의 서비스별 준비·시작 명령 조회 (실행 없음)
@@ -27,15 +36,16 @@ HELP
         exit 0 ;;
 esac
 
-if [ "$#" -eq 0 ]; then
-    set -- tui
-fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo 'Python 3.10 이상과 venv, pip를 설치하세요. README.md의 시작하기를 참고하세요.' >&2
     exit 1
 fi
-if [ "$1" = doctor ]; then
-    shift
+if [ "$action" = doctor ]; then
+    if [ "$#" -gt 0 ]; then
+        mode=$(lower_command "$1")
+        shift
+        set -- "$mode" "$@"
+    fi
     exec python3 -B scripts/doctor.py "$@"
 fi
-exec python3 scripts/workspace.py "$@"
+exec python3 scripts/workspace.py "$action" "$@"

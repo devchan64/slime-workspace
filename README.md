@@ -1,10 +1,11 @@
 # slime-workspace
 
-SLIME 공개 클라이언트와 커뮤니티 서버를 한 작업 폴더에서 관리합니다.
+SLIME 공개 클라이언트, 커뮤니티 서버, 게임 엔진을 한 작업 폴더에서 관리합니다.
 각 저장소는 독립적으로 커밋하고 업데이트합니다.
 
 - [slime-frontend](https://github.com/devchan64/slime-frontend) — 클라이언트
 - [slime-server](https://github.com/devchan64/slime-server) — 커뮤니티 서버
+- [slime-engine](https://github.com/devchan64/slime-engine) — 공용 게임 엔진 라이브러리
 
 ## 시작하기
 

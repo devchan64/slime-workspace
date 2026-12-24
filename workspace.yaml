@@ -3,3 +3,4 @@ branch: main
 repositories:
   slime-frontend: devchan64/slime-frontend
   slime-server: devchan64/slime-server
+  slime-engine: devchan64/slime-engine

@@ -7,3 +7,4 @@ repositories:
   slime-server: devchan64/slime-server      # 공통 서버와 worker
   slime-assets: devchan64/slime-assets      # 공개 에셋 원본과 등록부
   slime-engine: devchan64/slime-engine      # 공용 게임 엔진
+  slime-workflow: devchan64/slime-workflow  # 관리 GUI와 맵 편집기, 제작 도구

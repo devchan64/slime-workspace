@@ -99,7 +99,7 @@ class DevCommandsTest(unittest.TestCase):
         manifest = yaml.safe_load((workspace / "workspace.yaml").read_text())
         repos = manifest["repositories"]
         self.assertEqual(manifest["branch"], "main")
-        self.assertEqual(set(repos), {"slime-engine", "slime-server", "slime-frontend", "slime-assets"})
+        self.assertEqual(set(repos), {"slime-engine", "slime-server", "slime-frontend", "slime-assets", "slime-workflow"})
         for name, repo in repos.items():
             self.assertEqual(repo, f"devchan64/{name}")
             self.assertIn(f"[{name}](https://github.com/{repo})", readme)

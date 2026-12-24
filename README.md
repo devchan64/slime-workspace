@@ -2,13 +2,14 @@
 
 문서 버전: main
 
-SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진을 한 작업 폴더에서 관리합니다.
+SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도구를 한 작업 폴더에서 관리합니다.
 각 저장소는 독립적으로 커밋하고 업데이트합니다.
 
 - [slime-frontend](https://github.com/devchan64/slime-frontend) — 클라이언트
 - [slime-server](https://github.com/devchan64/slime-server) — SQLite 샘플과 PostgreSQL 게임 서버
 - [slime-assets](https://github.com/devchan64/slime-assets) — 클라이언트와 게임 개발에 필요한 공개 원본
 - [slime-engine](https://github.com/devchan64/slime-engine) — 공용 게임 엔진 라이브러리
+- [slime-workflow](https://github.com/devchan64/slime-workflow) — 관리 GUI, 맵 편집기와 제작 도구
 
 ## 처음 오셨다면
 
@@ -18,6 +19,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진을 한 작업
 |---|---|---|
 | 샘플 게임을 처음 플레이 | `./slime.sh doctor sample` | [SQLite 샘플](#공개-sqlite-샘플)에서 계정 생성 |
 | 자체 계정으로 게임 개발 | `./slime.sh doctor game` | [PostgreSQL 최소 설정](#postgresql-자체-계정용-최소-설정)과 서비스 4개 준비 |
+| 관리 GUI와 맵 편집기 실행 | [slime-workflow 시작하기](https://github.com/devchan64/slime-workflow#시작하기) 1~3단계에서 관리 도구와 렌더러를 설치하고 GUI 빌드와 에셋 연결 완료 | 루트에서 `(cd slime-workflow && . .venv/bin/activate && ./scripts/workflow.sh start)` 실행 후 4단계에 따라 확인 |
 
 `doctor`는 선택한 경로에 필요한 도구와 파일을 읽고 Docker 연결을 확인합니다. 설치하거나 서비스를 시작하지 않습니다. `[필요]`가 있으면 안내된 절차를 마친 뒤 다시 실행하세요. 이 검사는 파일 존재 여부와 모드 등 사전 조건만 확인합니다. 기동 후에는 SQLite 샘플은 서버 폴더의 `docker compose ps`, TUI 서비스는 루트의 `./slime.sh dev-status`로 확인하세요.
 
@@ -25,7 +27,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진을 한 작업
 
 Linux에서 Git과 Python 3.10 이상의 venv·pip를 준비합니다. 서버까지 개발하려면 Python 3.12 이상을 권장합니다. 공개 플레이에는 Docker Compose와 Node.js 22, npm도 필요합니다. 아래 명령은 새 셸에서 시작합니다.
 
-기본 설치는 위 공개 저장소 4개를 같은 경로 아래에 복제합니다. `slime-assets`는 GitHub 집계 기준 약 1.9 GiB이며 실제 다운로드 용량과 디스크 사용량은 달라질 수 있습니다. 작업 파일, npm 패키지와 Docker 이미지용 공간도 확보하세요. 프론트엔드는 이웃한 `slime-assets`에서 원장을 읽으므로 에셋 DB를 사용하지 않는 공개 샘플에도 이 저장소가 필요합니다.
+기본 설치는 위 공개 저장소 5개를 같은 경로 아래에 복제합니다. `slime-assets`는 GitHub 집계 기준 약 1.9 GiB이며 실제 다운로드 용량과 디스크 사용량은 달라질 수 있습니다. 작업 파일, npm 패키지와 Docker 이미지용 공간도 확보하세요. 프론트엔드는 이웃한 `slime-assets`에서 원장을 읽으므로 에셋 DB를 사용하지 않는 공개 샘플에도 이 저장소가 필요합니다.
 
 ```sh
 git clone https://github.com/devchan64/slime-workspace.git
@@ -124,7 +126,7 @@ services:
 
 | 파일 | 적용 범위 |
 |---|---|
-| [workspace.yaml](workspace.yaml) | 기본 공개 저장소 4개와 신규 복제 브랜치 |
+| [workspace.yaml](workspace.yaml) | 기본 공개 저장소 5개와 신규 복제 브랜치 |
 | `workspace.local.yaml` | `setup`과 `status`가 관리할 저장소를 기본 목록에 추가 |
 | `dev.local.yaml` | TUI와 `dev-commands`, `dev-status`의 기본 서비스 목록 전체를 교체 |
 | [workspace.lock.yaml](workspace.lock.yaml) | 통합 검증한 커밋 조합을 기록하는 파일. 현재 `pending`이며 `setup`은 잠금 파일을 적용하지 않음 |

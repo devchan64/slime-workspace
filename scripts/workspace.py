@@ -8,14 +8,47 @@ import sys
 import yaml
 
 root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser()
+parser.add_argument("action", choices=["status", "setup", "tui", "dev-status", "dev-commands"])
+args = parser.parse_args()
+if args.action == "dev-commands":
+    from dev_tui import ServiceConfigError, load
+    from dev_services import batch_steps, dependency_labels, display_command
+
+    try:
+        services = load(root)
+    except ServiceConfigError as error:
+        parser.error(str(error))
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        location = f" {mark.line + 1}행 {mark.column + 1}열" if mark else ""
+        parser.error(f"dev.local.yaml{location} YAML 형식을 확인하세요.")
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError, OverflowError):
+        parser.error("개발 서비스 설정을 확인하세요. services, cwd, 명령 배열, 포트와 의존성을 검사하세요.")
+    print("설정", "dev.local.yaml" if (root / "dev.local.yaml").exists() else "공개 기본값")
+    print("각 저장소 루트에서 실행합니다. 서비스별로 필요한 준비 단계만 선택하세요.")
+    print("필수 의존성은 일괄 시작에 자동 포함됩니다. after는 함께 선택한 서비스의 순서만 정합니다.")
+    for stage, step in enumerate(batch_steps(services), 1):
+        print(f"\n전체 시작 {stage}단계")
+        for name in step:
+            spec = services[name]
+            print(f"\n[{name}] {spec['cwd'].relative_to(root)}")
+            if spec.get("container") and not spec.get("create"):
+                print("  기존 컨테이너용입니다. 최초 생성은 해당 저장소의 DB 준비 절차를 따르세요.")
+            if spec.get("profile") == "assets":
+                print("  최초 설치  ./scripts/asset.sh dev install")
+            for label in dependency_labels(spec):
+                print(" ", label)
+            for key, label in (("setup", "준비"), ("auth_setup", "인증 준비"), ("command", "시작")):
+                if key in spec:
+                    print(f"  {label}  {display_command(spec[key])}")
+    sys.exit(0)
+
 config = yaml.safe_load((root / "workspace.yaml").read_text())
 local = root / "workspace.local.yaml"
 if local.is_file():
     config["repositories"].update(yaml.safe_load(local.read_text())["repositories"])
 
-parser = argparse.ArgumentParser()
-parser.add_argument("action", choices=["status", "setup", "tui", "dev-status"])
-args = parser.parse_args()
 if args.action in ("tui", "dev-status"):
     from dev_tui import main
     sys.exit(main(root, args.action == "dev-status", config["repositories"]))

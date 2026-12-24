@@ -5,6 +5,7 @@ from http.client import HTTPConnection, HTTPException
 from hashlib import sha256
 import json
 import re
+import shlex
 import subprocess
 import time
 from typing import NamedTuple
@@ -44,6 +45,32 @@ def defaults(root):
     if "api" in services:
         services["frontend"]["after"] = ["api"]
     return services
+
+
+# Hide the remaining arguments as a unit: a credential may span multiple
+# arguments (e.g. HTTP headers), and shell source is not an argv list.
+_SENSITIVE = re.compile(
+    r"password|passwd|passphrase|secret|token|credential|authorization|bearer|cookie|"
+    r"privatekey|apikey|accesskey|signingkey|clientkey|databaseurl|connectionstring|"
+    r"(?:pass|pwd|auth|key|dsn|header|pin)$|^user$|keyfile|authtype"
+)
+
+
+def display_command(argv):
+    """Format a display copy only. Never use this string to launch a process."""
+    compose = argv[:2] == ["docker", "compose"]
+    python = Path(argv[0]).name.startswith("python") if argv else False
+    for index, arg in enumerate(argv):
+        key = re.sub(r"[-_.]", "", arg.partition("=")[0]).lower()
+        if (not arg.isprintable() or "://" in arg or "@" in arg
+                or _SENSITIVE.search(key)
+                or re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*=", arg)
+                or arg.startswith(("-H", "-P", "-k", "-c", "-e"))
+                or (arg.startswith("-u") and not (python and arg == "-u"))
+                or (arg.startswith("-p") and not (compose and arg == "-p"))
+                or arg in ("--eval", "--command", "-lc", "-xc")):
+            return shlex.join(argv[:index] + ["[REDACTED]"])
+    return shlex.join(argv)
 
 
 def batch_steps(services, targets=None, *, stop=False):
@@ -93,6 +120,21 @@ def batch_steps(services, targets=None, *, stop=False):
         steps.append(step)
         graph.done(*step)
     return tuple(reversed(steps)) if stop else tuple(steps)
+
+
+def startup_stages(services):
+    """Full startup order for display. Subset plans use their own step numbers."""
+    return {name: index for index, step in enumerate(batch_steps(services), 1) for name in step}
+
+
+def dependency_labels(spec, *, statuses=None, selected=None):
+    required = spec.get("requires", [])
+    ordered = [name for name in spec.get("after", [])
+               if name not in required and (selected is None or name in selected)]
+    labels = [f"{name} {statuses[name]}" if statuses is not None else name for name in required]
+    yield "필수 의존성  " + (", ".join(labels) or "없음")
+    if ordered:
+        yield "함께 선택 시 시작 순서  " + ", ".join(ordered) + " 이후"
 
 
 def compose(spec, action):

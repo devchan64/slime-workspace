@@ -852,3 +852,19 @@ class BatchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "연결 서비스"):
                 dev.run_batch(self.services, self.logs, plan, stop=True, report=lambda text: None)
             perform.assert_not_called()
+
+    def test_full_stage_and_selected_plan_labels(self):
+        self.services["worker"] = dict(self.services["web"], port=45503)
+        self.services["web"]["after"] = ["worker"]
+        self.states["worker"] = self.off
+        lines = list(dev.dependency_lines("web", self.services, self.states))
+        self.assertIn("전체 시작 3단계", lines)
+        self.assertIn("필수 의존성  store OFF", lines)
+        self.assertIn("함께 선택 시 시작 순서  worker 이후", lines)
+        plan = dev.batch_plan(self.services, self.states, ["web"])
+        self.assertEqual([(row.step, row.name) for row in plan], [(1, "store"), (2, "web")])
+        self.assertNotIn("worker", " ".join(dev.batch_lines(plan, self.services, False)))
+        plan = dev.batch_plan(self.services, self.states)
+        self.assertIn("worker 이후", " ".join(dev.batch_lines(plan, self.services, False)))
+        plan = dev.batch_plan(self.services, self.states, stop=True)
+        self.assertNotIn("시작 순서", " ".join(dev.batch_lines(plan, self.services, True)))

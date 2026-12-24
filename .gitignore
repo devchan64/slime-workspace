@@ -8,5 +8,6 @@
 !/scripts/workspace.py
 !/scripts/dev_tui.py
 !/scripts/test_dev_tui.py
+!/scripts/test_dev_commands.py
 !/slime.sh
 !/scripts/dev_services.py

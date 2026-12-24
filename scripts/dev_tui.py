@@ -4,7 +4,6 @@ import fcntl
 import os
 from pathlib import Path
 import re
-import shlex
 import select
 import signal
 import socket
@@ -33,37 +32,57 @@ def asset_profile():
                 flags=["-m", "uvicorn"])
 
 
+class ServiceConfigError(ValueError):
+    """Safe CLI diagnostic with field names only, never the supplied value."""
+
+
 def load(root):
     path = root / "dev.local.yaml"
-    services = yaml.safe_load(path.read_text())["services"] if path.exists() else infra.defaults(root)
+    if path.exists():
+        config = yaml.safe_load(path.read_text())
+        if not isinstance(config, dict) or "services" not in config:
+            raise ServiceConfigError("dev.local.yaml의 services 목록을 확인하세요.")
+        services = config["services"]
+    else:
+        services = infra.defaults(root)
     if not isinstance(services, dict) or not services:
-        raise ValueError("services 목록을 확인하세요")
+        raise ServiceConfigError("services 목록을 확인하세요")
     for name, spec in services.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            raise ServiceConfigError("서비스 이름 오류")
         if not isinstance(spec, dict):
-            raise ValueError(f"{name} 서비스 설정 오류")
+            raise ServiceConfigError(f"{name} 서비스 설정 오류")
         profile = spec.get("profile")
+        if profile is not None and not isinstance(profile, str):
+            raise ServiceConfigError(f"{name}.profile 문자열이 필요합니다.")
         if profile == "assets":
             services[name] = spec = {**asset_profile(), **spec}
         elif profile in infra.PROFILES:
             services[name] = spec = {**infra.PROFILES[profile], **spec}
+        fields = ("container", "project", "compose") if "container" in spec else ("watch",)
+        for key in ("cwd", *fields):
+            value = spec.get(key)
+            if not isinstance(value, str) or not value.strip() or not value.isprintable():
+                raise ServiceConfigError(f"{name}.{key} 문자열이 필요합니다.")
         if "container" in spec:
             spec.update(group="INFRA", command=spec.get("create") or infra.compose(spec, "start"),
                         watch=spec["container"])
         spec.setdefault("group", {"frontend":"CLIENT","gateway":"TOOL","gui":"TOOL"}.get(name,"SERVER"))
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
-            raise ValueError("서비스 이름 오류")
-        for key in ("command", "flags", "restart", "setup", "auth_setup"):
-            values = spec.get(key, [])
-            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
-                raise ValueError(f"{name}.{key} 명령 배열 오류")
+        for key in ("command", "flags", "restart", "setup", "auth_setup", "create"):
+            if key not in spec and key != "command":
+                continue
+            values = spec.get(key)
+            if (not isinstance(values, list) or (not values and key != "flags")
+                    or not all(isinstance(v, str) and v and "\0" not in v for v in values)):
+                raise ServiceConfigError(f"{name}.{key} 명령 배열 오류")
         port = spec.get("port")
         valid_port = (profile == "game-worker" and port is None) or (type(port) is int and 0 < port < 65536)
-        if not spec["command"] or not spec["watch"] or not valid_port:
-            raise ValueError(name)
+        if not valid_port:
+            raise ServiceConfigError(f"{name}.port 설정을 확인하세요.")
         infra.configure_probe(name, spec)
         spec["cwd"] = (root / spec["cwd"]).resolve()
         if not spec["cwd"].is_relative_to(root):
-            raise ValueError("작업공간 밖 경로")
+            raise ServiceConfigError("작업공간 밖 경로")
         spec["pidfile"] = root / ".dev-tui" / (name + ".pid")
         spec["tag"] = f"{root}/{name}"
     infra.batch_steps(services)  # Validate the full graph before enabling controls.
@@ -427,9 +446,9 @@ def perform(name, spec, action, expected, logs, target=None):
 
 
 def help_lines(name, spec, width):
-    restart = shlex.join(spec["restart"]) if spec.get("restart") else "TUI 실행 그룹 종료 후 다시 시작"
+    restart = infra.display_command(spec["restart"]) if spec.get("restart") else "TUI 실행 그룹 종료 후 다시 시작"
     if "container" in spec:
-        restart = shlex.join(infra.compose(spec, "restart"))
+        restart = infra.display_command(infra.compose(spec, "restart"))
     entries = [
         "조작",
         "  m 선택 전환  g 현재 그룹 선택  A 전체 선택  C 해제",
@@ -461,8 +480,8 @@ def help_lines(name, spec, width):
         "  기본 재시작은 TUI 또는 DOC가 표시된 서비스에서 가능합니다.",
         "",
         f"{name}  /  127.0.0.1:{spec['port']}" if spec["port"] else f"{name}  /  포트 없음",
-        "  감시  " + shlex.join([spec["watch"], *spec.get("flags", [])]),
-        "  시작  " + shlex.join(spec["command"]),
+        "  감시  " + infra.display_command([spec["watch"], *spec.get("flags", [])]),
+        "  시작  " + infra.display_command(spec["command"]),
         "  재시작  " + restart,
         f"  로그  tail -F .dev-tui/{name}.log",
         "  설정  dev.local.yaml 수정 후 TUI 다시 열기",
@@ -505,7 +524,7 @@ def run_setup(logs, name, spec, target):
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
     path = logs / filename
     with (path.open("ab") if target == "w" else infra.open_log(path, spec, setup=True)) as log:
-        log.write(f"\n{time.ctime()}  {shlex.join(command)}\n".encode())
+        log.write(f"\n{time.ctime()}  {infra.display_command(command)}\n".encode())
         log.flush()
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT,
@@ -519,8 +538,9 @@ def dependency_lines(name, services, states, health=None):
     spec = services[name]
     deps = spec.get("requires", [])
     users = infra.dependents(name, services)
-    yield "선행 조건  " + (" · ".join(
-        f"{k} {health.get(k, infra.dependency_status(states[k]))}" for k in deps) or "없음")
+    statuses = {k: health.get(k, infra.dependency_status(states[k])) for k in deps}
+    yield from infra.dependency_labels(spec, statuses=statuses)
+    yield f"전체 시작 {infra.startup_stages(services)[name]}단계"
     if "container" in spec:
         yield infra.next_step(name, services, states)
     check = spec["healthcheck"]
@@ -535,8 +555,6 @@ def dependency_lines(name, services, states, health=None):
     condition = {"cognito-login": "game-cognito + 인증 API", "game-login": "game-dev + 로그인 POST 경로", "docker": "RUNNING + TCP + HEALTHY", "tcp": "감시 프로세스 + TCP",
                  "process": "동일 worker PID 2회 확인"}.get(check, f"감시 프로세스 + HTTP 200 {check}")
     yield f"준비 검사  {condition} · 최대 {spec['timeout']}초"
-    if spec.get("after"):
-        yield "일괄 시작 순서  " + ", ".join(spec["after"]) + " 이후 (함께 선택 시)"
     if users:
         yield "연결 서비스  " + " · ".join(
             f"{k} {health.get(k, infra.dependency_status(states[k]))}" for k in users)
@@ -577,7 +595,7 @@ def setup_lines(root, repositories, name, spec):
         yield f"   {label}  {repo}"
     yield ""
     yield f"d  {name} 개발 환경 준비"
-    yield "   " + (shlex.join(spec["setup"]) if spec.get("setup") else "setup 명령 미등록")
+    yield "   " + (infra.display_command(spec["setup"]) if spec.get("setup") else "setup 명령 미등록")
     if spec.get("profile") == "assets":
         yield "   최초 설치는 slime-assets에서 ./scripts/asset.sh dev install"
     yield "   의존성 또는 DB가 변경될 수 있습니다. 관련 서비스를 종료하세요."
@@ -739,13 +757,18 @@ def batch_plan(services, states, targets=None, *, stop=False):
 
 
 def batch_lines(plan, services, stop):
+    selected = {item.name for item in plan}
     for item in plan:
         spec = services[item.name]
         action = ("종료" if stop else "시작") if item.change else ("이미 정지" if stop else "유지·준비 확인")
         if item.change and spec.get("profile") == "assets":
             action += " · 종료 발행" if stop else " · 원장 동기화"
-        deps = ", ".join(spec.get("requires", []))
-        yield f"{item.step:2}  {item.name:12} {action}" + (f"  필수 {deps}" if deps else "")
+        summary = f"{item.step:2}  {item.name:12} {action}"
+        labels = infra.dependency_labels(spec, selected=selected)
+        yield summary + "  " + next(labels)
+        if not stop:
+            for label in labels:
+                yield "    " + label
 
 
 def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
@@ -801,7 +824,7 @@ def console(screen, services, logs, repositories=()):
     names = list(services)
     selection = (names[0], None)
     folded = set(names)
-    stages = {key: step for step, keys in enumerate(infra.batch_steps(services), 1) for key in keys}
+    stages = infra.startup_stages(services)
     marked = set()
     batch_request = cancel = None
     progress = []
@@ -1041,12 +1064,12 @@ def console(screen, services, logs, repositories=()):
                 line(height - 6, f" {selected.role}  PID {selected.pid}  PPID {selected.parent}")
                 line(height - 5, f" {selected.command}  " + (f"포트 {spec['port']} 수신" if selected.listener else ""))
             else:
-                detail = shlex.join(spec["restart"]) if spec.get("restart") else "종료 후 시작"
+                detail = infra.display_command(spec["restart"]) if spec.get("restart") else "종료 후 시작"
                 if len(members) > 1:
                     detail = " · ".join(f"{m.role} {m.pid}" for m in members)
                 if name in health:
                     line(height - 7, f" {name}  {health[name]}  PID {len(members)}개", colors["title"])
-                line(height - 6, " 시작    " + shlex.join(spec["command"]))
+                line(height - 6, " 시작    " + infra.display_command(spec["command"]))
                 line(height - 5, (" PID     " if len(members) > 1 else " 재시작  ") + detail)
             if len(tree) < rows:
                 line(height - 8, "─" * (width - 1), colors["title"])
@@ -1062,7 +1085,7 @@ def console(screen, services, logs, repositories=()):
                     elif not infra.active(states[name]):
                         reason, _ = infra.dependency_notice(name, "s", services, states, health)
                         hint = reason or hint + "  ·  s → y 시작"
-                line(height - 4, f" i 전체 {stages[name]}단계 · " + hint, colors["title"])
+                line(height - 4, f" i 전체 시작 {stages[name]}단계 · " + hint, colors["title"])
             if job:
                 message = f"{job_label} 진행 중  {int(time.monotonic() - started)}초   l 로그"
             if cancel is not None and progress:

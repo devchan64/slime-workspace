@@ -1,33 +1,123 @@
 # slime-workspace
 
-SLIME 공개 클라이언트, 커뮤니티 서버, 게임 엔진을 한 작업 폴더에서 관리합니다.
+문서 버전: main
+
+SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진을 한 작업 폴더에서 관리합니다.
 각 저장소는 독립적으로 커밋하고 업데이트합니다.
 
 - [slime-frontend](https://github.com/devchan64/slime-frontend) — 클라이언트
-- [slime-server](https://github.com/devchan64/slime-server) — 커뮤니티 서버
+- [slime-server](https://github.com/devchan64/slime-server) — SQLite 샘플과 PostgreSQL 게임 서버
+- [slime-assets](https://github.com/devchan64/slime-assets) — 클라이언트와 게임 개발에 필요한 공개 원본
 - [slime-engine](https://github.com/devchan64/slime-engine) — 공용 게임 엔진 라이브러리
 
 ## 시작하기
 
-Git, Python 3.9 이상, PyYAML이 필요합니다.
+Linux에서 Git과 Python 3.10 이상의 venv·pip를 준비합니다. 서버까지 개발하려면 Python 3.12 이상을 권장합니다. 공개 플레이에는 Docker Compose와 Node.js 22, npm도 필요합니다. 아래 명령은 새 셸에서 시작합니다.
+
+기본 설치는 위 공개 저장소 4개를 같은 경로 아래에 복제합니다. `slime-assets`는 GitHub 집계 기준 약 1.9 GiB이며 실제 다운로드 용량과 디스크 사용량은 달라질 수 있습니다. 작업 파일, npm 패키지와 Docker 이미지용 공간도 확보하세요. 프론트엔드는 이웃한 `slime-assets`에서 원장을 읽으므로 에셋 DB를 사용하지 않는 공개 샘플에도 이 저장소가 필요합니다.
 
 ```sh
 git clone https://github.com/devchan64/slime-workspace.git
 cd slime-workspace
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install PyYAML
+python3 -m pip install PyYAML==6.0.3
+python3 -c 'from yaml import CSafeLoader'
 ./slime.sh setup
 ./slime.sh status
+./slime.sh dev-commands
 ```
 
 `setup`은 [workspace.yaml](workspace.yaml)에 등록된 저장소 중 폴더가 없는 항목만 main에서 복제합니다. 기존 폴더의 브랜치와 미커밋 변경은 유지합니다. 실행 방법은 각 저장소의 README를 참고하세요.
 
 `status`는 origin을 확인하고 브랜치, 커밋, 변경 여부를 표시합니다. 저장소가 없거나 연결에 문제가 있으면 종료 코드 1을 반환합니다.
 
+첫 설치 후 새 터미널에서는 워크스페이스 루트로 이동해 `. .venv/bin/activate`를 실행합니다. `slime.sh`는 이 환경을 자동으로 찾지만 직접 실행하는 npm 명령은 현재 셸의 python3를 사용합니다. 위 import가 실패하면 LibYAML 지원 PyYAML을 설치한 뒤 진행하세요.
+
+## 처음 플레이하기 · 공개 SQLite 샘플
+
+워크스페이스 루트에서 가상환경을 활성화한 상태로 시작합니다. 이 경로에서는 에셋 DB와 편집 도구가 필요 없습니다. SQLite 샘플은 아래 Compose 명령으로 실행합니다. TUI의 `api`와 `worker`는 PostgreSQL용입니다. 두 API는 기본 포트 18080을 공유하므로 동시에 실행하지 마세요.
+
+```sh
+docker info >/dev/null
+docker compose version
+node --version
+cd slime-server
+docker compose up --build -d
+docker compose ps
+# api와 worker가 실행되면 최초 한 번만 계정을 만듭니다. 비밀번호는 12~256자입니다.
+docker compose exec api python -m app.community_accounts /var/lib/slime/world.sqlite3 visitor
+cd ../slime-frontend
+npm ci
+npm run dev -- --mode community
+```
+
+[로컬 클라이언트](http://127.0.0.1:8080/)에서 visitor로 로그인합니다. 탐사 정산 후 다시 로그인해 잔액을 확인합니다. 문제가 생기면 서버 폴더에서 `docker compose logs --tail 80 api worker`로 두 프로세스를 확인합니다. 종료할 때는 클라이언트 터미널에서 Ctrl+C를 누른 뒤 `cd ../slime-server && docker compose stop`을 실행합니다. 다음 실행에는 루트에서 아래 명령을 사용합니다. 기존 계정과 볼륨을 유지합니다.
+
+```sh
+. .venv/bin/activate
+(cd slime-server && docker compose up -d)
+(cd slime-frontend && npm run dev -- --mode community)
+```
+
+## 개발 서비스 선택하기
+
+워크스페이스 루트에서 `./slime.sh dev-commands`를 실행하면 TUI의 `STEP`과 같은 전체 시작 단계별로 작업 폴더와 명령을 표시합니다. `i` 의존성 화면에서도 전체 시작 단계와 다음 두 조건을 확인할 수 있습니다.
+
+- **필수 의존성**(`requires`)은 선택한 서비스의 일괄 시작 계획에 자동으로 포함됩니다.
+- **함께 선택 시 시작 순서**(`after`)는 두 서비스가 계획에 모두 포함될 때만 적용됩니다. 일부 서비스만 선택하면 계획의 단계 번호는 해당 대상 기준으로 다시 계산합니다.
+
+`dev-commands`는 조회만 하며 실제 서비스 상태는 `./slime.sh dev-status`로 확인합니다. `dev.local.yaml`이 있으면 그 파일의 목록이 기본 목록을 대체합니다. 비밀번호·토큰·키 옵션, 환경 변수 할당, URL 등 민감할 수 있는 인수가 있으면 해당 인수부터 끝까지 `[REDACTED]`로 가립니다. 이 표시는 조회용이며 실제 실행 인수는 바뀌지 않습니다. 별도 표식이 없는 위치 인수와 서비스 자체 로그에는 민감한 값이 남을 수 있으므로 공유 전 확인하세요.
+
+| 목적 | 서버 | 클라이언트 모드 |
+|---|---|---|
+| 공개 샘플 체험 | 위 Docker Compose 또는 서버 README의 Python 절차 | `community` |
+| PostgreSQL 자체 계정 개발 | 아래 첫 실행의 game-db → worker → api | `game-dev` |
+| 로컬 인증 연동 | 별도 로컬 구성의 game-db와 cognito → worker → api | `game-cognito` |
+
+공개 기본 목록의 `frontend`는 `community`로 실행됩니다. PostgreSQL 자체 계정을 사용하려면 아래 최소 설정을 적용하세요. 터미널에서 직접 실행할 때는 PostgreSQL API가 준비된 뒤 `slime-frontend` 폴더에서 최초 한 번 `npm ci`를 실행하고 `npm run dev -- --mode game-dev`로 시작합니다. TUI와 터미널에서 같은 서비스를 중복 실행하지 마세요.
+
+| 선택 기능 | 최초 준비와 시작 |
+|---|---|
+| 에셋 편집 | slime-assets에서 `./scripts/asset.sh dev install` 후 README의 DB 준비와 검사 진행. TUI의 asset-db와 assets를 사용합니다. |
+| 콘텐츠 편집 | slime-server-private에서 `bash scripts/backend.sh dev setup`으로 postgres와 redis를 만든 뒤 content를 시작합니다. 기존 통합 서버의 게임 API와 중복되지 않게 `--content-only`를 유지합니다. |
+| 관리 화면 | slime-workflow README에 따라 관리 환경, 렌더러와 GUI를 준비하고 gateway → gui 순으로 시작합니다. |
+
+프론트엔드는 `vendor/`에 고정한 엔진 패키지를 사용합니다. `slime-engine`은 엔진 소스 개발용이며 별도 실행 과정이 없습니다. 별도 후원 서비스와 문서 저장소는 게임 실행에 필요하지 않습니다.
+
+### PostgreSQL 자체 계정용 최소 설정
+
+공개 저장소만 사용하면서 TUI에서 게임 개발 화면까지 열려면 아래 내용을 워크스페이스 루트의 새 `dev.local.yaml`에 저장합니다. 기존 설정이 있으면 덮어쓰지 말고 필요한 항목만 대조하세요. Docker Compose, OpenSSL, sha256sum과 인접한 slime-assets가 필요합니다.
+
+```yaml
+services:
+  game-db: {profile: game-db}
+  worker: {profile: game-worker}
+  api: {profile: game-api, after: [worker]}
+  frontend:
+    cwd: slime-frontend
+    requires: [api]
+    setup: [npm, ci]
+    command: [npm, run, dev, --, --mode, game-dev]
+    watch: vite
+    port: 8080
+```
+
+`./slime.sh dev-commands`에서 game-dev를 확인한 뒤 `./slime.sh`를 엽니다. 아래 [첫 실행](#첫-실행) 순서대로 준비합니다. 이 구성은 비공개 저장소와 Cognito가 필요 없습니다. SQLite의 계정과 진행 정보는 PostgreSQL에 자동으로 옮겨지지 않습니다. 설정을 편집한 뒤에는 TUI를 닫았다 다시 열어야 합니다.
+
+이 최소 설정에서 최초 준비를 마치면 `A → S → y`로 4개 서비스를 함께 시작할 수 있습니다. `frontend`만 선택하면 `worker`가 자동으로 포함되지 않으므로 먼저 실행 중인지 확인하세요. 종료할 때는 `A → X`로 대상을 확인하고 공유 중인 서비스가 없을 때만 `y`를 누릅니다.
+
 ## 구성 관리
 
-같은 소유자의 추가 저장소는 workspace.local.yaml의 repositories 항목에 같은 형식으로 등록할 수 있습니다. 로컬 설정과 하위 저장소는 루트 Git 추적 대상에서 제외됩니다.
+비공개 환경은 접근 권한과 Git 인증을 준비한 뒤 필요한 저장소만 `workspace.local.yaml`에 추가하고 `./slime.sh setup`을 다시 실행합니다. 아래는 하단의 전체 서비스 예시에 필요한 추가 저장소입니다. 이 파일은 복제 목록만 확장합니다. 서비스 선택은 `dev.local.yaml`에서 합니다.
+
+```yaml
+repositories:
+  slime-security: devchan64/slime-security
+  slime-server-private: devchan64/slime-server-private
+  slime-workflow: devchan64/slime-workflow
+```
+로컬 설정과 하위 저장소는 루트 Git 추적 대상에서 제외됩니다.
 
 workspace.lock.yaml의 pending은 아직 통합 검증된 커밋 조합이 없다는 뜻입니다. setup은 잠금 파일을 적용하지 않습니다.
 
@@ -142,14 +232,15 @@ tail -f .dev-tui/frontend.log
 | asset-db | 25432 | 에셋 전용 PostgreSQL |
 | assets | 8791 | 에셋 API와 발행·전달 worker |
 
-상단 `INFRA`는 TCP 연결과 HEALTHY를 모두 확인한 컨테이너 및 READY인 로컬 인증 서비스 수, `DEV`는 감시 프로세스를 감지한 서비스 수입니다. 포트가 없는 worker의 TCP는 `N/A`로 표시합니다. 목록에서 `i`를 누르거나 `u`로 Setup을 열면 선택한 서비스의 준비 순서와 현재 의존성 상태가 표시됩니다. 선행 서비스는 자동으로 시작하지 않습니다.
+상단 `INFRA`는 TCP 연결과 HEALTHY를 모두 확인한 컨테이너 및 READY인 로컬 인증 서비스 수, `DEV`는 감시 프로세스를 감지한 서비스 수입니다. 포트가 없는 worker의 TCP는 `N/A`로 표시합니다. 목록에서 `i`를 누르거나 `u`로 Setup을 열면 선택한 서비스의 준비 순서와 현재 의존성 상태가 표시됩니다. 개별 시작(`s`)은 선행 서비스를 자동으로 시작하지 않습니다. 일괄 시작(`S`)은 필수 의존성을 계획에 포함합니다.
 
 #### 첫 실행
 
 1. `game-db`에서 `s → y`를 누릅니다. `NEW`면 전용 컨테이너와 영구 볼륨을 만들고, 정지 상태라면 기존 컨테이너를 시작합니다. `HEALTHY`를 확인합니다.
-2. 아래 비공개 로컬 구성을 쓸 때는 먼저 `cognito`를 시작하고 READY를 확인합니다. `api`에서 `u → d → y`로 개발 환경을 준비합니다. API와 worker가 공유하는 가상환경, 맵·삽화 검사, DB 마이그레이션, 역할 권한과 채널 초기화를 수행합니다. 자체 계정 모드에서 새 계정이 필요하면 별도 터미널에서 `cd slime-server && bash scripts/dev_game.sh account visitor`를 실행합니다.
+2. 아래 비공개 로컬 구성을 쓸 때는 `cognito`에서 최초 한 번 `u → d → y`로 설치한 뒤 `s → y`로 시작하고 READY를 확인합니다. `api`에서 `u → d → y`로 개발 환경을 준비합니다. API와 worker가 공유하는 가상환경, 맵·삽화 검사, DB 마이그레이션, 역할 권한과 채널 초기화를 수행합니다. 자체 계정 모드에서 새 계정이 필요하면 별도 터미널에서 `cd slime-server && bash scripts/dev_game.sh account visitor`를 실행합니다.
 3. `worker`, `api` 순서로 각각 `s → y`를 누릅니다. `OPEN`은 TCP 연결, `READY`는 API의 `/readyz`가 DB에서 worker와 실행 설정 일치를 확인했다는 의미입니다. 포트가 없는 worker는 프로세스 상태를 표시합니다.
-4. 시작 전 `SETUP`이 표시되면 해당 서비스 설치 기록과 의존성을 확인하세요. 게임 Setup을 다시 실행할 때는 먼저 API와 worker를 종료하세요. 혼자 실행하는 API는 worker가 준비될 때까지 `HTTP 503`로 표시됩니다.
+4. frontend에서 최초 한 번 `u → d → y`로 npm 의존성을 설치하고 `s → y`로 시작합니다. [게임 화면](http://127.0.0.1:8080/)에서 선택한 모드의 계정으로 로그인하고 첫 캐릭터를 만듭니다. 종료는 frontend → api → worker → game-db 순으로 각각 `x → y`를 사용합니다. 다른 사용자가 공유하는 DB는 유지하세요.
+5. 시작 전 `SETUP`이 표시되면 해당 서비스 설치 기록과 의존성을 확인하세요. 게임 Setup을 다시 실행할 때는 먼저 API와 worker를 종료하세요. 혼자 실행하는 API는 worker가 준비될 때까지 `HTTP 503`로 표시됩니다.
 
 게임은 Redis, 편집 DB, 편집 API 없이 실행할 수 있습니다. 기존 계정과 플레이 데이터는 새 DB로 자동 복사하지 않습니다. 별도 편집 환경이 필요한 경우에만 `postgres`와 `redis`를 시작하고 `content`를 실행합니다. 기존 편집 API와 종료 발행은 전환 전 소유 경로를 유지합니다. `content`의 Setup은 게임 Setup과 별개입니다.
 
@@ -302,7 +393,7 @@ MODE!는 이전 Vite 모드, AUTH MODE는 개발 인증 경로가 없는 API, AU
 
 ### PostgreSQL 개발 계정 로그인
 
-자체 계정 모드는 공개 game-api 프로필과 frontend의 npm run dev -- --mode game-dev 명령을 조합합니다. 이 경우 cognito 관련 의존성과 API 명령 재정의를 제외합니다. 설정을 변경했다면 TUI를 다시 열고 frontend만 선택해 r → y로 재시작하세요. 열려 있는 게임 화면의 메모리 세션은 사라집니다. http://localhost:8080/ 에서 개발 서버에 등록한 계정으로 로그인합니다. 기존 Cognito 계정은 자동 이전되지 않습니다. 계정 생성 절차는 첫 실행 항목에 있습니다.
+자체 계정 모드는 공개 game-api 프로필과 frontend의 npm run dev -- --mode game-dev 명령을 조합합니다. 이 경우 cognito 관련 의존성과 API 명령 재정의를 제외합니다. 인증 방식까지 전환할 때는 기존 frontend와 api를 종료하고 설정을 변경한 뒤 TUI를 다시 열어 api와 frontend를 순서대로 시작하세요. 이미 자체 계정 API를 사용하고 클라이언트 모드만 바꿨다면 frontend만 다시 시작합니다. 열려 있는 게임 화면의 메모리 세션은 사라집니다. http://localhost:8080/ 에서 개발 서버에 등록한 계정으로 로그인합니다. 기존 Cognito 계정은 자동 이전되지 않습니다. 계정 생성 절차는 첫 실행 항목에 있습니다.
 
 - api의 READY는 게임 DB와 worker 설정 일치를 뜻합니다.
 - frontend의 READY는 game-dev 모드로 실행한 Vite에서 로그인 경로로 GET을 보내 HTTP 405와 Allow 헤더의 POST를 확인했다는 뜻입니다. 비밀번호를 전송하거나 세션을 만들지 않습니다.

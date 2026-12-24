@@ -1,0 +1,5 @@
+workspace: devchan64/slime-workspace
+branch: main
+repositories:
+  slime-frontend: devchan64/slime-frontend
+  slime-server: devchan64/slime-server

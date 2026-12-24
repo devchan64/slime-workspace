@@ -1,0 +1,3 @@
+# 통합 검증을 통과한 커밋 조합만 기록한다.
+status: pending
+commits: {}

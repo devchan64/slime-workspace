@@ -1,7 +1,9 @@
 workspace: devchan64/slime-workspace
 branch: main
+
+# 공개 기본 설치. ./slime.sh setup은 누락된 저장소만 복제한다.
 repositories:
-  slime-frontend: devchan64/slime-frontend
-  slime-server: devchan64/slime-server
-  slime-assets: devchan64/slime-assets
-  slime-engine: devchan64/slime-engine
+  slime-frontend: devchan64/slime-frontend  # 게임 클라이언트
+  slime-server: devchan64/slime-server      # 공통 서버와 worker
+  slime-assets: devchan64/slime-assets      # 공개 에셋 원본과 등록부
+  slime-engine: devchan64/slime-engine      # 공용 게임 엔진

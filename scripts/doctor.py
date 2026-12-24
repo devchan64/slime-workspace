@@ -65,46 +65,44 @@ def check(root, mode):
             from dev_tui import load
         try:
             services = load(root)
-            example = yaml.safe_load((root / "examples" / f"dev.{mode}.yaml").read_text())
+            template = ".private/dev.private.yaml" if mode == "private" else "examples/dev.game.yaml"
+            example = yaml.safe_load((root / template).read_text())
             required = set(example["services"])
             absent = sorted(required - services.keys())
             report(not absent, "서비스 목록", "dev.local.yaml에 추가할 서비스 " + ", ".join(absent))
-            expected = "game-dev" if mode == "game" else "game-cognito"
+            args = example["services"]["frontend"]["command"]
+            expected = args[args.index("--mode") + 1]
             command = services.get("frontend", {}).get("command", [])
             report(any(pair == ("--mode", expected) for pair in zip(command, command[1:])),
-                   "frontend " + expected, f"dev.local.yaml을 examples/dev.{mode}.yaml과 대조하세요.")
+                   "frontend " + expected, f"dev.local.yaml을 {template}과 대조하세요.")
             api = services.get("api", {})
-            report(api.get("watch") == ("local_cognito.bridge:create_api" if mode == "private"
-                                        else "app.postgres_game_api:create_game_api"),
-                   "API 인증 모드", f"examples/dev.{mode}.yaml의 api 설정을 확인하세요.")
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError, yaml.YAMLError):
+            expected_api = example["services"]["api"].get("watch", "app.postgres_game_api:create_game_api")
+            report(api.get("watch") == expected_api,
+                   "API 인증 모드", f"{template}의 api 설정을 확인하세요.")
+        except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError, OverflowError, yaml.YAMLError):
             report(False, "서비스 설정", "./slime.sh dev-commands 로 설정 오류를 확인하세요.")
 
-    if mode == "private":
-        files("slime-security", ["local_cognito/run.sh"], setup)
-        files("slime-security", [".local/cognito-libs/jwt/__init__.py"],
-              "slime-security에서 bash local_cognito/run.sh setup")
-        files("slime-frontend", ["node_modules/.bin/vite"], "slime-frontend에서 npm ci")
-        files("slime-server-private", ["scripts/backend.sh"], setup)
-        files("slime-server-private", [".local/dev-requirements.sha256", ".local/secrets/content_service_secret"],
-              "slime-server-private에서 bash scripts/backend.sh dev setup")
-        files("slime-assets", [".local/venvs/asset-service/bin/python", ".local/asset-service.env"],
-              "slime-assets에서 ./scripts/asset.sh dev install 후 ./scripts/asset.sh dev setup")
-        files("slime-workflow", [".venv/bin/python", ".local/hermes-mcp/bin/python",
-                                 "gui/ui/map/vendor/field-renderer/town-renderer.mjs",
-                                 "gui/ui/battle/vendor/battle-renderer/battle-renderer.mjs",
-                                 "gui/dist/app.js", ".local/content/connection.yaml"],
-              "slime-workflow README의 시작하기 1~3단계를 확인하세요.")
+    if mode == "private" and yaml is not None:
+        try:
+            checks = yaml.safe_load((root / ".private/checks.yaml").read_text())
+            for item in checks:
+                files(item["folder"], item["files"], item["hint"])
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+            report(False, "로컬 점검 목록", "권한이 있는 개발자용 설정 파일을 확인하세요.")
     return missing
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="./slime.sh doctor", description=__doc__)
-    parser.add_argument("mode", choices=("sample", "game", "private"), nargs="?", default="sample")
+    modes = ["sample", "game"]
+    if (ROOT / ".private/README.md").is_file():
+        modes.append("private")
+    parser.add_argument("mode", choices=modes, nargs="?", default="sample")
     mode = parser.parse_args().mode
     section = {"sample": "공개 SQLite 샘플", "game": "PostgreSQL 자체 계정용 최소 설정",
                "private": "비공개 통합 환경 첫 설치"}[mode]
     print(section)
     missing = check(ROOT, mode)
-    print(f"확인 필요 {len(missing)}건 · README.md → {section}")
+    guide = ".private/README.md" if mode == "private" else "README.md"
+    print(f"확인 필요 {len(missing)}건 · {guide} → {section}")
     sys.exit(int(bool(missing)))

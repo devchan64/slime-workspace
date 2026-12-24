@@ -75,6 +75,14 @@ def load(root):
             if (not isinstance(values, list) or (not values and key != "flags")
                     or not all(isinstance(v, str) and v and "\0" not in v for v in values)):
                 raise ServiceConfigError(f"{name}.{key} 명령 배열 오류")
+        for field in ("setup_record", "auth_record"):
+            if field in spec and (not isinstance(spec[field], str) or not spec[field]):
+                raise ServiceConfigError(f"{name}.{field} 경로 오류")
+        paths = spec.get("setup_files", [])
+        if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
+            raise ServiceConfigError(f"{name}.setup_files 경로 목록 오류")
+        if type(spec.get("publish_on_stop", False)) is not bool:
+            raise ServiceConfigError(f"{name}.publish_on_stop 설정 오류")
         port = spec.get("port")
         valid_port = (profile == "game-worker" and port is None) or (type(port) is int and 0 < port < 65536)
         if not valid_port:
@@ -93,7 +101,7 @@ def matches(spec, argv):
     # Match the interpreter's script, including node_modules/.bin/vite.
     script = spec["watch"]
     # Keep the previous API controllable until the first switch to the local adapter.
-    if script == "local_cognito.bridge:create_api" and "app.postgres_game_api:create_game_api" in argv[:6]:
+    if spec.get("profile") == "game-api" and spec.get("auth_setup") and "app.postgres_game_api:create_game_api" in argv[:6]:
         script = "app.postgres_game_api:create_game_api"
     return any(arg == script or arg.endswith("/" + script) for arg in argv[:6]) and all(
         flag in argv for flag in spec.get("flags", [])
@@ -189,7 +197,7 @@ def inspect_services(services):
     states = snapshot(services)
     targets = listeners(s["port"] for k,s in services.items() if "container" not in s and states[k][2])
     health = {k: infra.probe(s, states[k]).detail for k, s in services.items()
-              if (s["healthcheck"].startswith("/") or s["healthcheck"] in ("game-login", "cognito-login")) and states[k][2]}
+              if (s["healthcheck"].startswith("/") or s["healthcheck"] in ("game-login", "adapter-login")) and states[k][2]}
     for k, spec in services.items():
         if not infra.active(states[k]) and infra.needs_setup(spec):
             health[k] = "SETUP"
@@ -410,9 +418,7 @@ def perform(name, spec, action, expected, logs, target=None):
             if len(owners) != 1:
                 raise ValueError("TUI가 시작한 서비스만 종료 가능")
             pid = next(iter(owners))
-            split_backend = spec["watch"] == "scripts/dev_server.py" and any(
-                flag in spec.get("flags", []) for flag in ("--api-only", "--content-only"))
-            if spec.get("profile") == "assets" or split_backend:
+            if spec.get("profile") == "assets" or spec.get("publish_on_stop"):
                 # 백엔드 감시기가 별도 세션의 자식들을 정리할 때 로그 파이프를 유지한다.
                 # asset.sh forwards TERM on exit. Signal only its API to avoid
                 # interrupting publication with a second termination signal.
@@ -547,12 +553,12 @@ def dependency_lines(name, services, states, health=None):
     if check == "game-login":
         yield "인증  개발 서버 자체 계정 · MODE! 표시 시 frontend 재시작 필요"
         yield "AUTH 오류 시 api 및 프록시 경로를 확인하세요."
-    if check == "cognito-login":
-        yield "개발용 Cognito · MODE!는 frontend 실행 모드 불일치"
-    if spec["watch"] == "local_cognito.bridge:create_api":
+    if check == "adapter-login":
+        yield "별도 인증 서비스 · MODE!는 frontend 실행 모드 불일치"
+    if spec.get("auth_ready"):
         yield "AUTH MODE · api 종료 후 u → a → y로 인증만 준비"
-        yield "AUTH ERR · cognito 상태, 공개 키 일치 여부와 DB 설정 확인"
-    condition = {"cognito-login": "game-cognito + 인증 API", "game-login": "game-dev + 로그인 POST 경로", "docker": "RUNNING + TCP + HEALTHY", "tcp": "감시 프로세스 + TCP",
+        yield "AUTH ERR · 인증 서비스 상태, 공개 키 일치 여부와 DB 설정 확인"
+    condition = {"adapter-login": "Vite 모드 + 인증 API", "game-login": "game-dev + 로그인 POST 경로", "docker": "RUNNING + TCP + HEALTHY", "tcp": "감시 프로세스 + TCP",
                  "process": "동일 worker PID 2회 확인"}.get(check, f"감시 프로세스 + HTTP 200 {check}")
     yield f"준비 검사  {condition} · 최대 {spec['timeout']}초"
     if users:
@@ -564,8 +570,8 @@ def dependency_lines(name, services, states, health=None):
                  if v.get("profile") in game}
         if all(k in peers for k in game):
             db, api, worker = (peers[k] for k in game)
-            if services[api]["watch"] == "local_cognito.bridge:create_api":
-                yield f"첫 실행  1 {db} HEALTHY 및 cognito READY 확인"
+            if services[api].get("auth_ready"):
+                yield f"첫 실행  1 {db} HEALTHY 및 인증 서비스 READY 확인"
                 yield f"         2 {api} Setup (u → d → y)"
             else:
                 yield f"첫 실행  1 {db} s → y (HEALTHY 확인)"
@@ -995,11 +1001,11 @@ def console(screen, services, logs, repositories=()):
                 continue
 
             watchdogs = [k for k in names if "container" not in services[k]
-                         and services[k].get("profile") != "local-cognito"]
+                         and services[k].get("profile") != "auth-provider"]
             count = sum(bool(states[key][0]) for key in watchdogs)
             containers = [states[k] for k in names if "container" in services[k]]
             healthy = sum(infra.container_ready(state) for state in containers)
-            providers = [k for k in names if services[k].get("profile") == "local-cognito"]
+            providers = [k for k in names if services[k].get("profile") == "auth-provider"]
             healthy += sum(health.get(k) == "READY" for k in providers)
             title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
             if marked:

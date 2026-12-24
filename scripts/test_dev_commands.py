@@ -118,21 +118,18 @@ class DevCommandsTest(unittest.TestCase):
         import re
         workspace = Path(__file__).resolve().parents[1]
         blocks = re.findall(r"```yaml\n(.*?)\n```", (workspace / "README.md").read_text(), re.S)
-        for name in ("dev.game", "workspace.private"):
-            self.assertIn((workspace / f"examples/{name}.yaml").read_text().strip(), blocks)
-        private = workspace / "examples/dev.private.yaml"
-        shutil.copy(private, self.config)
-        result = self.query()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(re.findall(r"^\[([\w-]+)\]", result.stdout, re.M)), 12)
-        self.assertIn("--mode game-cognito", result.stdout)
-        self.assertIn("--content-only", result.stdout)
+        self.assertIn((workspace / "examples/dev.game.yaml").read_text().strip(), blocks)
+        self.assertEqual({p.name for p in (workspace / "examples").glob("*.yaml")}, {"dev.game.yaml"})
 
         # 서비스 추가와 기본 포트 변경이 README에서 빠지지 않도록 대조한다.
         from scripts.dev_tui import load
         readme = (workspace / "README.md").read_text()
         section = readme.split("### 게임 서버와 인프라", 1)[1].split("#### 첫 실행", 1)[0]
         rows = re.findall(r"^\| ([a-z-]+) \| (없음|[0-9]+) \|", section, re.M)
+        for file in ("slime-server/compose.dev-db.yaml", "slime-assets/scripts/asset.sh"):
+            path = self.root / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
         services = load(self.root)
         self.assertEqual(len(rows), len(services))
         self.assertEqual(dict(rows), {name: str(spec["port"] or "없음")
@@ -158,12 +155,11 @@ class DevCommandsTest(unittest.TestCase):
             self.assertEqual(doctor.check(self.root, "sample"), [])
             self.assertIn("서비스 설정", doctor.check(self.root, "game"))
             self.assertNotIn("DEMO_SECRET", output.getvalue())
-            for mode in ("game", "private"):
-                config = (self.root / f"examples/dev.{mode}.yaml").read_text()
-                self.config.write_text(config)
-                missing = doctor.check(self.root, "game")
-                self.assertEqual(bool(missing), mode == "private")
-                self.assertEqual(self.config.read_text(), config)
-            self.assertIn("slime-workflow/.local/hermes-mcp/bin/python",
-                          doctor.check(self.root, "private"))
+            config = (self.root / "examples/dev.game.yaml").read_text()
+            for mode in ("game-dev", "community"):
+                current = config.replace("game-dev", mode)
+                self.config.write_text(current)
+                self.assertEqual(bool(doctor.check(self.root, "game")), mode != "game-dev")
+                self.assertEqual(self.config.read_text(), current)
+            self.assertIn("로컬 점검 목록", doctor.check(self.root, "private"))
             self.assertFalse((self.root / ".dev-tui").exists())

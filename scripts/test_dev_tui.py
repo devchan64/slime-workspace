@@ -158,7 +158,7 @@ with socket.socket() as sock:
   game-db: {profile: game-db}
   api: {profile: game-api}
   worker: {profile: game-worker}
-  redis: {profile: redis}
+  redis: {cwd: ., container: redis, project: demo, port: 26379, compose: compose.test.yml}
   asset-db: {profile: asset-db}
   assets: {profile: assets, requires: [asset-db]}
 """)
@@ -191,7 +191,7 @@ with socket.socket() as sock:
                                 (["a"], "자기 자신"), (["b", "b"], "중복"), (["b"], "순환")):
                 with self.subTest(key=key, deps=deps):
                     services = {"a": {"profile": "game-db", key: deps},
-                                "b": {"profile": "redis", "after": ["a"]}}
+                                "b": {"profile": "asset-db", "after": ["a"]}}
                     path.write_text(yaml.safe_dump({"services": services}))
                     with self.assertRaisesRegex(ValueError, error):
                         dev.load(root)
@@ -211,59 +211,67 @@ with socket.socket() as sock:
         self.assertIn("worker", " ".join(dev.dependency_lines(
             "api", services, dict.fromkeys(services, (set(), set(), False)))))
 
-    def test_local_cognito_profile_and_dependencies(self):
+    def test_local_provider_profile_and_dependencies(self):
         from unittest.mock import patch
         root = self.logs.parent
         (root / "dev.local.yaml").write_text("""services:
   game-db: {profile: game-db}
-  cognito: {profile: local-cognito}
+  provider:
+    profile: auth-provider
+    cwd: .
+    port: 19001
+    command: [python3, -m, demo.provider]
+    watch: demo.provider
+    healthcheck: /health
   api:
     profile: game-api
-    requires: [game-db, cognito]
+    requires: [game-db, provider]
     auth_setup: [bash, auth-setup.sh]
-    watch: local_cognito.bridge:create_api
+    watch: demo.adapter:api
+    auth_ready: /demo/ready
   frontend:
     cwd: slime-frontend
     watch: vite
     port: 8080
-    command: [npm, run, dev, --, --mode, game-cognito]
-    requires: [api, cognito]
+    command: [npm, run, dev, --, --mode, demo-mode]
+    auth_ready: /demo/ready
+    requires: [api, provider]
 """)
         specs = dev.load(root)
         self.assertEqual(dev.infra.batch_steps(specs, "frontend"),
-                         (("game-db", "cognito"), ("api",), ("frontend",)))
-        self.assertTrue(dev.matches(specs["cognito"], ["python3", "-m", "local_cognito.provider"]))
+                         (("game-db", "provider"), ("api",), ("frontend",)))
+        self.assertTrue(dev.matches(specs["provider"], ["python3", "-m", "demo.provider"]))
         self.assertTrue(dev.matches(specs["api"], ["python", "-m", "uvicorn", "app.postgres_game_api:create_game_api"]))
         running = ({1}, {1}, True)
         states = dict.fromkeys(specs, running)
         states["game-db"] = dev.infra.Container("db", "RUNNING", True, "HEALTHY")
-        self.assertIn("frontend", dev.infra.dependency_notice("cognito", "x", specs, states)[1])
+        self.assertIn("frontend", dev.infra.dependency_notice("provider", "x", specs, states)[1])
         self.assertIn("종료", dev.infra.dependency_notice("api", "a", specs, states)[0])
         states["api"] = (set(), set(), False)
         with patch.object(dev.infra, "needs_setup", return_value=True) as setup:
             self.assertIn("전체 Setup", dev.infra.dependency_notice("api", "a", specs, states)[0])
             setup.assert_called_once_with(specs["api"], game_only=True)
             setup.return_value = False
-            self.assertEqual(dev.infra.dependency_notice("api", "a", specs, states, {"cognito":"READY"}), ("", ""))
+            self.assertEqual(dev.infra.dependency_notice("api", "a", specs, states, {"provider":"READY"}), ("", ""))
         states["api"] = running
-        states["cognito"] = (set(), set(), False)
-        self.assertIn("cognito", dev.infra.dependency_notice("api", "s", specs, states)[0])
+        states["provider"] = (set(), set(), False)
+        self.assertIn("provider", dev.infra.dependency_notice("api", "s", specs, states)[0])
         with patch.object(dev.infra, "readiness", side_effect=["READY", "HTTP 404"]):
             self.assertEqual(dev.infra.probe(specs["api"], running).detail, "AUTH MODE")
         with patch.object(dev.infra, "readiness", side_effect=["READY", "HTTP 503"]):
             self.assertEqual(dev.infra.probe(specs["api"], running).detail, "AUTH ERR")
-        states["cognito"] = running
+        states["provider"] = running
         with patch.object(dev.infra, "readiness") as read:
             lines = list(dev.dependency_lines("frontend", specs, states,
-                                              {"api": "AUTH ERR", "cognito": "READY"}))
+                                              {"api": "AUTH ERR", "provider": "READY"}))
             self.assertIn("api AUTH ERR", lines[0])
-            self.assertIn("cognito READY", lines[0])
+            self.assertIn("provider READY", lines[0])
             self.assertTrue(any("시작 차단" in line for line in lines))
             read.assert_not_called()
-        with patch.object(Path, "read_bytes", return_value=b"vite\0--mode\0game-cognito\0"), \
+        with patch.object(Path, "read_bytes", return_value=b"vite\0--mode\0demo-mode\0"), \
              patch.object(dev.infra, "readiness", return_value="READY") as probe:
             self.assertTrue(dev.infra.probe(specs["frontend"], running).ready)
-            probe.assert_called_once_with(8080, "/v1/auth/local/ready", timeout=.35)
+            probe.assert_called_once_with(8080, "/demo/ready", timeout=.35)
 
     def test_game_login_requires_mode_and_post_route(self):
         from unittest.mock import patch
@@ -383,7 +391,7 @@ with socket.socket() as sock:
 
     def test_infra_health_and_identity(self):
         spec = self.infrastructure()["redis"]
-        row = ["abc", "slime", "redis", "running", "healthy", "127.0.0.1:16379->6379/tcp",
+        row = ["abc", "demo", "redis", "running", "healthy", "127.0.0.1:26379->6379/tcp",
                str(spec["cwd"] / spec["compose"])]
         state = dev.infra.container_state(spec, [row], True)
         self.assertIn("HEALTHY", dev.describe(state, spec))
@@ -403,8 +411,8 @@ with socket.socket() as sock:
             with patch.object(dev,"snapshot",side_effect=[{"redis":before},{"redis":after}]), \
                  patch.object(dev.subprocess,"run") as run, patch.object(dev.os,"killpg") as kill:
                 dev.perform("redis",spec,key,before,self.logs)
-                self.assertEqual(run.call_args.args[0],["docker","compose","-p","slime","-f",
-                                                      "docker-compose.infra.yml",verb,"redis"])
+                self.assertEqual(run.call_args.args[0],["docker","compose","-p","demo","-f",
+                                                      "compose.test.yml",verb,"redis"])
                 kill.assert_not_called()
         with patch.object(dev,"snapshot",return_value={"redis":up._replace(identity="other")}), \
              patch.object(dev.subprocess,"run") as run, self.assertRaises(ValueError):
@@ -649,10 +657,10 @@ with socket.socket() as sock:
         specs = {}
         for name, port in (("api", 59995), ("content", 59996)):
             flag = f"--{name}-only"
-            specs[name] = dict(cwd=".", watch="scripts/dev_server.py", flags=[flag],
-                               port=port, command=[sys.executable, "scripts/dev_server.py", flag])
+            specs[name] = dict(cwd=".", watch="scripts/example.py", flags=[flag], publish_on_stop=True,
+                               port=port, command=[sys.executable, "scripts/example.py", flag])
         (root / "scripts").mkdir()
-        (root / "scripts/dev_server.py").write_text("import time; time.sleep(30)")
+        (root / "scripts/example.py").write_text("import time; time.sleep(30)")
         (root / "dev.local.yaml").write_text(yaml.safe_dump(dict(services=specs)))
         services = dev.load(root)
 

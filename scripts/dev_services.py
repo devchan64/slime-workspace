@@ -13,16 +13,8 @@ from typing import NamedTuple
 
 GAME = ["bash", "scripts/dev_game.sh"]
 PROFILES = {
-    "local-cognito": dict(cwd="slime-security", port=18765, group="INFRA",
-                          command=["bash", "local_cognito/run.sh", "start"],
-                          setup=["bash", "local_cognito/run.sh", "setup"],
-                          watch="local_cognito.provider", flags=["-m"], healthcheck="/healthz"),
     "game-db": dict(cwd="slime-server", port=15433, project="slime-game-dev", container="game-db",
                     compose="compose.dev-db.yaml", create=GAME + ["db"]),
-    "postgres": dict(cwd="slime-server-private", port=15432, project="slime", container="db",
-                     compose="docker-compose.infra.yml"),
-    "redis": dict(cwd="slime-server-private", port=16379, project="slime", container="redis",
-                  compose="docker-compose.infra.yml"),
     "asset-db": dict(cwd="slime-assets", port=25432, project="slime-assets-local", container="asset-db",
                      compose="docker-compose.database.yml"),
     "game-api": dict(cwd="slime-server", port=18080, command=GAME + ["api"], setup=GAME + ["setup"],
@@ -243,23 +235,22 @@ def active(state):
 
 def needs_setup(spec, *, game_only=False):
     root = spec["cwd"]
-    if spec.get("profile") == "local-cognito":
-        return not all((root / ".local/cognito-libs" / module / "__init__.py").is_file()
-                       for module in ("jwt", "cryptography"))
+    if any(not (root / path).is_file() for path in spec.get("setup_files", [])):
+        return True
     if spec.get("profile") in ("game-api", "game-worker"):
         folder = root / ".local/dev-game"
         record = folder / "ready"
-        if not game_only and spec.get("watch") == "local_cognito.bridge:create_api":
+        if not game_only and spec.get("auth_record"):
             try:
-                if (folder / "cognito-ready").read_bytes() != record.read_bytes():
+                if (folder / spec["auth_record"]).read_bytes() != record.read_bytes():
                     return True
             except OSError:
                 return True
         inputs = ["requirements.txt", "requirements-postgres.txt"]
         if not all((folder / f).is_file() for f in ("api","worker")):
             return True
-    elif spec["watch"] == "scripts/dev_server.py":
-        record = root / ".local/dev-requirements.sha256"
+    elif spec.get("setup_record"):
+        record = root / spec["setup_record"]
         inputs = ["requirements.txt"]
     else:
         return False
@@ -272,14 +263,22 @@ def needs_setup(spec, *, game_only=False):
 
 
 def configure_probe(name, spec):
+    if "auth_ready" in spec:
+        path = spec["auth_ready"]
+        if not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9_-][a-zA-Z0-9._/-]*", path):
+            raise ValueError(f"{name}.auth_ready 경로 오류")
     if "container" in spec:
         default = "docker"
     elif spec["port"] is None:
         default = "process"
     elif spec.get("profile") == "game-api":
         default = "/readyz"
-    elif spec["watch"] == "vite" and "game-cognito" in spec["command"]:
-        default = "cognito-login"
+    elif spec["watch"] == "vite" and spec.get("auth_ready"):
+        command = spec["command"]
+        if "--mode" not in command[:-1]:
+            raise ValueError(f"{name}.command에 --mode가 필요합니다.")
+        spec["login_mode"] = command[command.index("--mode") + 1]
+        default = "adapter-login"
     elif spec["watch"] == "vite" and "game-dev" in spec["command"]:
         default = "game-login"
     else:
@@ -299,8 +298,7 @@ class Probe(NamedTuple):
     detail: str
 
 
-def game_login_probe(watch, port, timeout, *, cognito=False):
-    # An already-running Vite may still use the previous Cognito configuration.
+def game_login_probe(watch, port, timeout, *, mode="game-dev", auth_ready=None):
     # npm may keep an intermediate sh -c vite process next to the Node listener.
     candidates = []
     for pid in watch:
@@ -313,11 +311,11 @@ def game_login_probe(watch, port, timeout, *, cognito=False):
     if len(candidates) != 1:
         return Probe(False, "MODE?")
     args = candidates[0]
-    mode = b"game-cognito" if cognito else b"game-dev"
+    mode = mode.encode()
     if not any(pair == (b"--mode", mode) for pair in zip(args, args[1:])):
         return Probe(False, "MODE!")
-    if cognito:
-        status = readiness(port, "/v1/auth/local/ready", timeout=timeout)
+    if auth_ready:
+        status = readiness(port, auth_ready, timeout=timeout)
         return Probe(status == "READY", status)
     # GET on this POST-only route never sends credentials or issues a session.
     conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -345,13 +343,14 @@ def probe(spec, state, *, http_timeout=.35):
         return Probe(True, "WORK")
     if not opened:
         return Probe(False, "TCP 닫힘")
-    if check in ("game-login", "cognito-login"):
-        return game_login_probe(watch, spec["port"], http_timeout, cognito=check == "cognito-login")
+    if check in ("game-login", "adapter-login"):
+        return game_login_probe(watch, spec["port"], http_timeout,
+                                mode=spec.get("login_mode", "game-dev"), auth_ready=spec.get("auth_ready"))
     if check == "tcp":
         return Probe(True, "OPEN")
     status = readiness(spec["port"], check, timeout=http_timeout)
-    if status == "READY" and spec["watch"] == "local_cognito.bridge:create_api":
-        status = readiness(spec["port"], "/v1/auth/local/ready", timeout=http_timeout)
+    if status == "READY" and spec.get("auth_ready"):
+        status = readiness(spec["port"], spec["auth_ready"], timeout=http_timeout)
         if status != "READY":
             return Probe(False, "AUTH MODE" if status == "HTTP 404" else "AUTH ERR")
     return Probe(status == "READY", status)
@@ -414,14 +413,14 @@ def dependency_notice(name, action, services, states, health=None):
                 return "먼저 " + next_step(dep, services, states), ""
     if action in ("s", "r") and needs_setup(services[name]):
         return f"{name} Setup 필요 · u → d → y", ""
-    if action == "d" and services[name].get("profile") == "local-cognito" and active(states[name]):
+    if action == "d" and services[name].get("profile") == "auth-provider" and active(states[name]):
         return "인증 서비스 종료 후 Setup을 실행하세요.", ""
     if action == "d" and services[name].get("profile") in ("game-api","game-worker"):
         if any(active(states[k]) for k,s in services.items() if s.get("profile") in ("game-api","game-worker")):
             return "Setup 전에 api와 worker를 종료하세요.", ""
     if action in ("x", "r"):
         users = [key for key in dependents(name, services) if active(states[key])]
-        if any(services[k].get("profile") == "assets" or services[k]["watch"] == "scripts/dev_server.py"
+        if any(services[k].get("profile") == "assets" or services[k].get("publish_on_stop")
                for k in users):
             return "종료 발행을 먼저 완료하세요 · " + ", ".join(users), ""
         if users:

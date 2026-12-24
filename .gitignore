@@ -15,6 +15,5 @@
 !/examples/
 /examples/*
 !/examples/dev.game.yaml
-!/examples/dev.private.yaml
-!/examples/workspace.private.yaml
+/.private/
 !/scripts/doctor.py

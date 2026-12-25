@@ -615,6 +615,33 @@ def help_lines(name, spec, width):
     yield from wrap_rows(entries, width)
 
 
+SERVICE_ROLES = {
+    "game-db": "게임 저장 DB",
+    "postgres": "콘텐츠 편집 DB",
+    "redis": "콘텐츠 메시지 전달",
+    "asset-db": "에셋 등록 DB",
+    "cognito": "개발 계정 인증",
+    "worker": "게임 처리·정산",
+    "api": "게임 API",
+    "assets": "에셋 편집·발행",
+    "content": "콘텐츠 편집·발행",
+    "gateway": "관리 명령 게이트웨이",
+    "gui": "관리 화면·맵 편집기",
+    "frontend": "게임 클라이언트",
+}
+
+
+def service_footer(width, all_marked, busy):
+    """작은 화면에서도 닫기와 도움말은 잘리지 않게 한다."""
+    if busy:
+        return " ? 도움말  l 로그"
+    toggle = "전체해제" if all_marked else "전체선택"
+    if width < 56:
+        return f" a {toggle} m 선택 g 그룹 ? l q"
+    footer = f" a {toggle}  m 선택  g 그룹  ? 도움말  l 로그  q 닫기"
+    return footer + ("  Space 새로고침" if width >= 72 else "")
+
+
 def cell_width(char):
     return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
 
@@ -1259,6 +1286,8 @@ def console(screen, services, logs, repositories=()):
                 title = f" 선택 {len(marked)}  " + title
             if width >= 56:
                 title += f"    {updated}  ·  2s"
+                if width >= 74:
+                    title += f"   {index + 1}/{len(tree)}행"
             if inspection and not loading:
                 title = " 조회 중 ·" + title
             line(0, title, curses.A_BOLD | colors["title"])
@@ -1270,7 +1299,7 @@ def console(screen, services, logs, repositories=()):
                 header = "STEP " + header
             if width >= 100:
                 header = header.ljust(82) + "REQUIRES"
-            line(1, header, colors["title"])
+            line(1, header.ljust(width - 1), curses.A_REVERSE | colors["title"])
             rows = max(1, height - 9)
             start = max(0, min(index - rows // 2, len(tree) - rows))
             for i, (key, child) in enumerate(tree[start:start + rows], start):
@@ -1308,8 +1337,18 @@ def console(screen, services, logs, repositories=()):
                 style = colors[tone] if tone else 0
                 if i == index:
                     text += " " * max(0, width - 1 - sum(map(cell_width, text)))
-                    style |= curses.A_REVERSE | curses.A_BOLD
-                line(2 + i - start, text, style)
+                    style = colors["title"] | curses.A_REVERSE | curses.A_BOLD
+                y = 2 + i - start
+                # 정상 행은 상태 열만 강조해 서비스명과 경고가 눈에 띄게 한다.
+                highlight_status = not child and i != index and tone == "ok"
+                line(y, text, 0 if highlight_status else style)
+                if highlight_status:
+                    status_column = header.index("MODE")
+                    status_end = header.index("PID") if "PID" in header else width - 1
+                    try:
+                        screen.chgat(y, status_column, status_end - status_column, style)
+                    except curses.error:
+                        pass
             listener = targets.get(spec["port"])
             members = groups[name]
             pid_count = "조회 중" if name not in states else f"{len(members)}개"
@@ -1333,8 +1372,13 @@ def console(screen, services, logs, repositories=()):
                     line(height - 7, f" {name}  {health[name]}  PID {len(members)}개", colors["title"])
                 line(height - 6, " 시작    " + infra.display_command(spec["command"]))
                 line(height - 5, (" PID     " if len(members) > 1 else " 재시작  ") + detail)
+            if width >= 80 and rows - len(tree) >= 3:
+                line(2 + len(tree), " STEP 시작 순서 · 종료는 역순    ▶ PID 펼치기    PID 뒤 * 포트 수신", curses.A_DIM)
             if len(tree) < rows:
-                line(height - 8, "─" * (width - 1), colors["title"])
+                role = SERVICE_ROLES.get(name, spec["group"])
+                caption = f" {role}  "
+                line(height - 8, caption + "─" * max(0, width - 1 - sum(map(cell_width, caption))),
+                     colors["title"] | curses.A_BOLD)
             if not selected:
                 if name not in checked:
                     hint = f"조회 중 {len(checked)}/{len(names)}"
@@ -1356,6 +1400,8 @@ def console(screen, services, logs, repositories=()):
                 message = progress[-1]
             style = colors["warning"] if pending else colors["title"] if job else message_style
             guide = " ↑↓ 이동 · 조회 후 조작 가능" if name not in checked else " ↑↓ 선택   ←→ 접기·펼치기   Enter 전환"
+            if name in checked and len(members) <= 1 and not selected:
+                guide = " ↑↓ 이동   PgUp/PgDn 페이지   Home/End 처음·끝" if wide else " ↑↓ 이동   m 선택   ? 도움말"
             line(height - 3, message or guide, curses.A_BOLD | (style if message else 0))
             if pending:
                 prompt = " y 실행   그 외 취소"
@@ -1380,13 +1426,9 @@ def console(screen, services, logs, repositories=()):
                 line(height - 2, controls, curses.A_DIM if name not in checked else 0)
             if cancel is not None:
                 line(height - 2, " b 진행 보기  c 중단 요청")
-            footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
-            if not job:
-                toggle = "전체해제" if len(marked) == len(names) else "전체선택"
-                footer = f" a {toggle}  m 선택  g 그룹  q 닫기"
-                if wide:
-                    footer += "  ? 도움말  l 로그"
-            line(height - 1, footer, curses.A_REVERSE | colors["title"])
+            footer = service_footer(width, len(marked) == len(names), bool(job))
+            line(height - 1, footer + " " * max(0, width - 1 - sum(map(cell_width, footer))),
+                 curses.A_REVERSE | colors["title"])
             key = wait_for_input()
             if key in (-1, curses.KEY_RESIZE):
                 continue

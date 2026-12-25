@@ -8,6 +8,16 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_footer_fits_terminal_and_tracks_selection(self):
+        for width in (36, 44, 55, 56, 72, 83, 100):
+            for marked in (True, False):
+                footer = dev.service_footer(width, marked, False)
+                self.assertLess(sum(map(dev.cell_width, footer)), width)
+                self.assertIn("전체해제" if marked else "전체선택", footer)
+                self.assertIn("q", footer)
+        self.assertNotIn("전체선택", dev.service_footer(84, False, True))
+
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

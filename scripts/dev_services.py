@@ -507,7 +507,28 @@ def next_step(name, services, states):
     return f"{name} 실행 중" if active(state) else f"{name} s → y"
 
 
+def action_services(name, action, services):
+    """확인 화면과 실행 직전 재검사에서 같은 범위의 상태를 요구한다."""
+    spec = services[name]
+    game = ("game-api", "game-worker")
+    required = {name}
+    if action in ("s", "r") or (action in ("d", "a") and spec.get("profile") in game):
+        required.update(spec.get("requires", []))
+    if action in ("x", "r"):
+        required.update(dependents(name, services))
+    if action == "d" and spec.get("profile") in game:
+        required.update(k for k, item in services.items() if item.get("profile") in game)
+    return {k: item for k, item in services.items() if k in required}
+
+
 def dependency_notice(name, action, services, states, health=None):
+    related = action_services(name, action, services)
+    if action not in ("d", "a"):
+        # 일반 실행 요청의 대상 자체는 TUI에서 별도로 검사한다.
+        related.pop(name)
+    missing = [k for k in related if k not in states]
+    if missing:
+        return "상태 조회 중 · " + ", ".join(missing), ""
     if action == "a":
         spec = services[name]
         if not spec.get("auth_setup") or spec.get("profile") != "game-api":

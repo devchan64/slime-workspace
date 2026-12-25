@@ -224,7 +224,12 @@ class DevCommandsTest(unittest.TestCase):
         off = (set(), set(), False)
         states = dict.fromkeys(specs, off)
         with patch.dict("os.environ", {}, clear=True), patch.object(shutil, "which", return_value="/bin/tool"):
-            with patch.object(tui, "snapshot", return_value=states), patch.object(tui, "listeners", return_value={}):
+            with (
+                patch.object(tui, "processes", return_value=dict.fromkeys(specs, off[:2])),
+                patch.object(tui, "listening", return_value=False),
+                patch.object(tui, "listeners", return_value={}),
+                patch.object(dev_services, "docker_rows", return_value=[]),
+            ):
                 health = tui.inspect_services(specs)[2]
                 self.assertEqual([health[key] for key in ("gateway", "gui")], ["SETUP", "SETUP"])
             install(".venv/bin/python")

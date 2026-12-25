@@ -3,6 +3,7 @@ import curses
 import fcntl
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import select
 import signal
@@ -14,7 +15,7 @@ import unicodedata
 from itertools import chain
 from threading import Event, Thread
 from typing import NamedTuple
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 
 import yaml
 
@@ -100,7 +101,7 @@ def configure_workflow_ports(services):
 def load(root):
     path = root / "dev.local.yaml"
     if path.exists():
-        config = yaml.safe_load(path.read_text())
+        config = yaml.load(path.read_text(), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         if not isinstance(config, dict) or "services" not in config:
             raise ServiceConfigError("dev.local.yaml의 services 목록을 확인하세요.")
         services = config["services"]
@@ -177,8 +178,12 @@ def matches(spec, argv):
 
 def processes(services):
     result = {name: (set(), set()) for name in services}
+    if not services:
+        return result
+    by_directory = {}
     leaders = {}
     for name, spec in services.items():
+        by_directory.setdefault(spec["cwd"], []).append((name, spec))
         try:
             leaders[name] = int(spec["pidfile"].read_text())
         except (OSError, ValueError):
@@ -186,11 +191,12 @@ def processes(services):
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             cwd = proc.joinpath("cwd").readlink()
+            candidates = by_directory.get(cwd)
+            if not candidates:
+                continue
             pid = int(proc.name)
             argv = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
-            for name, spec in services.items():
-                if cwd != spec["cwd"]:
-                    continue
+            for name, spec in candidates:
                 watchers, owners = result[name]
                 if matches(spec, argv):
                     watchers.add(pid)
@@ -260,15 +266,55 @@ def wait_ready(name, spec, *, cancel=None):
     raise TimeoutError(f"{name} 준비 대기 {spec['timeout']}초 초과 · {detail}")
 
 
-def inspect_services(services):
-    states = snapshot(services)
-    targets = listeners(s["port"] for k,s in services.items() if "container" not in s and states[k][2])
-    health = {k: infra.probe(s, states[k]).detail for k, s in services.items()
-              if (s["healthcheck"].startswith("/") or s["healthcheck"] in ("game-login", "adapter-login")) and states[k][2]}
-    for k, spec in services.items():
-        if not infra.active(states[k]) and infra.needs_setup(spec):
-            health[k] = "SETUP"
-    return states, targets, health
+def inspect_host(name, spec, processes_result, listeners_result):
+    """서비스별로 TCP와 상태 검사를 마친 뒤 열린 포트의 수신 PID만 연결한다."""
+    port = spec["port"]
+    opened = bool(port and listening(port))
+    watch, owners = processes_result.result()[name]
+    state = watch, owners, opened
+    check = spec["healthcheck"]
+    detail = None
+    if opened and (check.startswith("/") or check in ("game-login", "adapter-login")):
+        detail = infra.probe(spec, state).detail
+    listener = listeners_result.result().get(port) if opened else None
+    return state, listener, detail
+
+
+def inspect_container(spec, docker_result):
+    opened = listening(spec["port"])
+    return infra.container_state(spec, docker_result.result(), opened), None, None
+
+
+def inspect_services(services, report=None):
+    """공유 조회는 한 번씩 실행하고 완료된 행은 설정 순서와 무관하게 전달한다."""
+    hosts = {k: s for k, s in services.items() if "container" not in s}
+    containers = {k: s for k, s in services.items() if "container" in s}
+    states, targets, health = {}, {}, {}
+    with ThreadPoolExecutor(3) as shared, ThreadPoolExecutor(4) as probes, ThreadPoolExecutor(4) as docker:
+        pending = {}
+        if containers:
+            rows = shared.submit(infra.docker_rows)
+            for name, spec in containers.items():
+                pending[docker.submit(inspect_container, spec, rows)] = name
+        if hosts:
+            processes_result = shared.submit(processes, hosts)
+            ports = [s["port"] for s in hosts.values() if s["port"]]
+            listeners_result = shared.submit(listeners, ports)
+            for name, spec in hosts.items():
+                pending[probes.submit(inspect_host, name, spec, processes_result, listeners_result)] = name
+        for future in as_completed(pending):
+            name = pending[future]
+            state, listener, detail = future.result()
+            if not infra.active(state) and infra.needs_setup(services[name]):
+                detail = "SETUP"
+            states[name] = state
+            if listener:
+                targets[services[name]["port"]] = listener
+            if detail:
+                health[name] = detail
+            if report:
+                report(name, state, listener, detail)
+    return {name: states[name] for name in services}, targets, health
 
 
 class Listener(NamedTuple):
@@ -524,6 +570,7 @@ def help_lines(name, spec, width):
         restart = infra.display_command(infra.compose(spec, "restart"))
     entries = [
         "조작",
+        "  목록 Home/End 처음·끝  PgUp/PgDn 한 화면 이동",
         "  m 선택 전환  g 그룹 선택  a 전체 선택·해제  c 해제",
         "  대소문자 구분 없음 · 선택 표시가 있으면 s/x로 일괄 계획 열기",
         "  y 계획 실행  c 중단 요청  b 진행 기록  t 이전 대상 다시 계획",
@@ -611,10 +658,16 @@ def dependency_lines(name, services, states, health=None):
     spec = services[name]
     deps = spec.get("requires", [])
     users = infra.dependents(name, services)
-    statuses = {k: health.get(k, infra.dependency_status(states[k])) for k in deps}
+
+    def status(key):
+        if key not in states:
+            return "조회 중"
+        return health.get(key, infra.dependency_status(states[key]))
+
+    statuses = {k: status(k) for k in deps}
     yield from infra.dependency_labels(spec, statuses=statuses)
     yield f"전체 시작 {infra.startup_stages(services)[name]}단계"
-    if "container" in spec:
+    if "container" in spec and name in states:
         yield infra.next_step(name, services, states)
     check = spec["healthcheck"]
     if check == "game-login":
@@ -630,7 +683,7 @@ def dependency_lines(name, services, states, health=None):
     yield f"준비 검사  {condition} · 최대 {spec['timeout']}초"
     if users:
         yield "연결 서비스  " + " · ".join(
-            f"{k} {health.get(k, infra.dependency_status(states[k]))}" for k in users)
+            f"{k} {status(k)}" for k in users)
     game = ("game-db", "game-api", "game-worker")
     if spec.get("profile") in game:
         peers = {v.get("profile"): k for k, v in services.items()
@@ -647,7 +700,7 @@ def dependency_lines(name, services, states, health=None):
             yield f"재설치 전 {api}와 {worker}를 모두 종료하세요."
     else:
         for dep in deps:
-            yield infra.next_step(dep, services, states)
+            yield infra.next_step(dep, services, states) if dep in states else f"{dep} 조회 중"
         if deps:
             yield f"선행 서비스 준비 후 {name} 시작 (s → y)"
     for action, label in (("d", "Setup"), ("s", "시작"), ("x", "종료"), ("r", "재시작")):
@@ -777,7 +830,8 @@ def status_text(state, spec, listener=None):
 
 def confirmed_action(services, name, action, expected, logs, target, warning):
     spec = services[name]
-    reason, current_warning = infra.dependency_notice(name, action, services, snapshot(services))
+    related = infra.action_services(name, action, services)
+    reason, current_warning = infra.dependency_notice(name, action, services, snapshot(related))
     if reason or warning != current_warning:
         raise ValueError(reason or "연결 서비스가 변경됐습니다. 다시 확인하세요.")
     if action in ("d", "a"):
@@ -797,6 +851,13 @@ def batch_plan(services, states, targets=None, *, stop=False):
     selected = set(chain.from_iterable(steps))
     if not selected:
         raise ValueError("서비스를 선택하세요.")
+    required = selected.copy()
+    if stop:
+        for key in selected:
+            required.update(infra.dependents(key, services))
+    missing = [k for k in services if k in required and k not in states]
+    if missing:
+        raise ValueError("상태 조회 중 · " + ", ".join(missing))
     plan = []
     ports = {}
     for index, step in enumerate(steps, 1):
@@ -855,7 +916,11 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
 
     check_cancel()
     names = [item.name for item in plan]
-    current = batch_plan(services, snapshot(services), names, stop=stop)
+    related = {name: services[name] for name in names}
+    if stop:
+        for name in names:
+            related.update(infra.action_services(name, "x", services))
+    current = batch_plan(services, snapshot(related), names, stop=stop)
     if current != plan:
         raise ValueError("서비스 상태 변경 · 계획을 다시 확인하세요.")
     for index, item in enumerate(plan, 1):
@@ -889,22 +954,51 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
     return "완료"
 
 
+def inspect_tree(services, updates=None):
+    """완성된 행을 조회별 큐로 보내고 최종 결과는 서비스 설정 순서로 반환한다."""
+    groups = {name: () for name in services}
+
+    def collect(name, state, listener, detail):
+        members = service_processes(name, services[name], state, listener)
+        groups[name] = members
+        if updates is not None:
+            updates.put((name, state, listener, detail, members))
+
+    states, targets, health = inspect_services(services, report=collect)
+    return states, targets, health, groups
+
+
 def read_key(screen):
     key = screen.getch()
     # Keep curses function keys, resize events and timeout values unchanged.
     return key + 32 if ord("A") <= key <= ord("Z") else key
 
 
+def navigation_index(key, index, count, rows):
+    """한 줄 이동은 순환하고 페이지 이동은 목록 양 끝에서 멈춘다."""
+    if key in (curses.KEY_UP, ord("k")):
+        return (index - 1) % count
+    if key in (curses.KEY_DOWN, ord("j")):
+        return (index + 1) % count
+    if key == curses.KEY_HOME:
+        return 0
+    if key == curses.KEY_END:
+        return count - 1
+    if key == curses.KEY_PPAGE:
+        return max(0, index - rows)
+    if key == curses.KEY_NPAGE:
+        return min(count - 1, index + rows)
+    return None
+
+
 def console(screen, services, logs, repositories=()):
     colors = palette()
     message_style = 0
-    screen.timeout(200)
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     names = list(services)
-    selection = (names[0], None)
     folded = set(names)
     stages = infra.startup_stages(services)
     marked = set()
@@ -920,7 +1014,6 @@ def console(screen, services, logs, repositories=()):
     job_label = ""
     log_refresh = 0
     message = ""
-    refresh = 0
     actions = {"s": "시작", "r": "재시작", "x": "종료"}
 
     def open_plan(keys, stop):
@@ -929,14 +1022,62 @@ def console(screen, services, logs, repositories=()):
         batch_request = tuple(keys), stop
         panel, offset = "일괄 계획", 0
         try:
-            plan = batch_plan(services, snapshot(services), batch_request[0], stop=stop)
+            current = checked if inspection is not None else snapshot(services)
+            plan = batch_plan(services, current, batch_request[0], stop=stop)
             preview = [f"대상 {len(plan)}개 · 변경 {sum(row.change for row in plan)}개",
                        *batch_lines(plan, services, stop)]
         except (ValueError, OSError) as error:
             plan, preview = (), [f"실행 차단 · {error}"]
 
     preview = []
-    with ThreadPoolExecutor(1) as pool:
+    inspection = None
+    job_names = ()
+    selection = (names[0], None)
+    updates = None
+    loading = True
+    # 화면은 직전 값을 유지하고 새 조작은 이번 조회에서 확인된 상태만 사용한다.
+    checked = {}
+    states = {}
+    targets, health = {}, {}
+    groups = {name: () for name in names}
+    refresh = float("inf")
+    updated = "--:--:--"
+
+    def start_inspection():
+        """조회마다 큐를 분리해 이전 작업의 늦은 응답이 최신 상태를 덮지 않게 한다."""
+        nonlocal updates, inspection, refresh, checked
+        checked = {}
+        updates = SimpleQueue()
+        inspection = observer.submit(inspect_tree, services, updates)
+        refresh = float("inf")
+
+    def wait_for_input():
+        """키 입력, 새 서비스 행, 로그 또는 작업 진행 표시 시점까지 기다린다."""
+        if loading or inspection is not None:
+            screen.refresh()
+        if loading and inspection is None:
+            start_inspection()
+            wait([inspection], timeout=.025)
+        if inspection is not None:
+            progress_deadline = time.monotonic() + .2
+            screen.timeout(15)
+            while not inspection.done() and updates.empty():
+                if job and (job.done() or time.monotonic() >= progress_deadline):
+                    return -1
+                key = read_key(screen)
+                if key != -1 or (panel == "로그" and time.monotonic() >= log_refresh):
+                    return key
+            return -1
+        if job:
+            screen.timeout(200)
+        else:
+            deadline = refresh
+            if panel == "로그" and log_refresh > time.monotonic():
+                deadline = min(deadline, log_refresh)
+            screen.timeout(max(1, int((deadline - time.monotonic()) * 1000) + 1))
+        return read_key(screen)
+
+    with ThreadPoolExecutor(1) as pool, ThreadPoolExecutor(2) as observer:
         while True:
             if job and job.done():
                 try:
@@ -950,13 +1091,37 @@ def console(screen, services, logs, repositories=()):
                     progress.append(message)
                     cancel = None
                 job = None
-                refresh = 0
-            if time.monotonic() >= refresh:
-                states, targets, health = inspect_services(services)
-                groups = {k: service_processes(k, svc, states[k], targets.get(svc["port"]))
-                          for k, svc in services.items()}
+                if loading:
+                    # 이미 조회된 작업 대상은 재검사 전까지 다시 조작하지 않는다.
+                    for key in job_names:
+                        states.pop(key, None)
+                        health.pop(key, None)
+                        targets.pop(services[key]["port"], None)
+                        groups[key] = ()
+                start_inspection()
+            if inspection is not None and inspection.done():
+                states, targets, health, groups = inspection.result()
+                checked = states
+                loading = False
                 updated = time.strftime("%H:%M:%S")
                 refresh = time.monotonic() + 2
+                inspection = None
+                updates = None
+            while updates is not None and not updates.empty():
+                key, state, listener, detail, members = updates.get_nowait()
+                states[key] = state
+                checked[key] = state
+                groups[key] = members
+                if listener:
+                    targets[services[key]["port"]] = listener
+                else:
+                    targets.pop(services[key]["port"], None)
+                if detail:
+                    health[key] = detail
+                else:
+                    health.pop(key, None)
+            if inspection is None and time.monotonic() >= refresh:
+                start_inspection()
             tree = tree_rows(groups, folded)
             if selection not in tree:
                 selection = (selection[0], None)
@@ -980,7 +1145,7 @@ def console(screen, services, logs, repositories=()):
             if height < 10 or width < 36:
                 line(0, "최소 36열 × 10행 필요")
                 line(1, "q 닫기")
-                key = read_key(screen)
+                key = wait_for_input()
                 if key == ord("c") and cancel is not None:
                     cancel.set()
                 if key == ord("q") and not job:
@@ -999,12 +1164,12 @@ def console(screen, services, logs, repositories=()):
                     if follow:
                         offset = max(0, len(lines) - size)
                 elif panel == "Setup":
-                    entries = chain(dependency_lines(name, services, states, health),
+                    entries = chain(dependency_lines(name, services, checked, health),
                                     setup_lines(logs.parent, repositories, name, spec))
                     lines = list(wrap_rows(entries, width - 1))
                     footer = (" a 인증  " if spec.get("auth_setup") else "") + " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
                 elif panel == "의존성":
-                    lines = list(wrap_rows(dependency_lines(name, services, states, health), width - 1))
+                    lines = list(wrap_rows(dependency_lines(name, services, checked, health), width - 1))
                 elif panel == "로그":
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
                     if time.monotonic() >= log_refresh or log_width != width:
@@ -1034,12 +1199,13 @@ def console(screen, services, logs, repositories=()):
                         style = colors["warning"]
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
-                key = read_key(screen)
+                key = wait_for_input()
                 if panel == "일괄 계획" and key == ord("y") and plan and not job:
                     cancel = Event()
                     progress = []
                     job_label = "일괄 종료" if batch_request[1] else "일괄 시작"
                     started = time.monotonic()
+                    job_names = tuple(item.name for item in plan if item.change)
                     job = pool.submit(run_batch, services, logs, plan, stop=batch_request[1],
                                       report=progress.append, cancel=cancel)
                     panel, follow, offset = "일괄 진행", True, 0
@@ -1048,10 +1214,12 @@ def console(screen, services, logs, repositories=()):
                 elif key == ord("c") and cancel is not None:
                     cancel.set()
                     progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
+                elif panel == "Setup" and key in (ord("w"), ord("d"), ord("a")) and name not in checked:
+                    message, panel, message_style = f"{name} 상태 조회 중", None, colors["warning"]
                 elif panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
                                           or (key == ord("a") and spec.get("auth_setup"))):
                     if key in (ord("d"), ord("a")):
-                        reason, _ = infra.dependency_notice(name, chr(key), services, states, health)
+                        reason, _ = infra.dependency_notice(name, chr(key), services, checked, health)
                         if reason:
                             message, panel, message_style = reason, None, colors["warning"]
                             continue
@@ -1078,16 +1246,21 @@ def console(screen, services, logs, repositories=()):
 
             watchdogs = [k for k in names if "container" not in services[k]
                          and services[k].get("profile") != "auth-provider"]
-            count = sum(bool(states[key][0]) for key in watchdogs)
-            containers = [states[k] for k in names if "container" in services[k]]
-            healthy = sum(infra.container_ready(state) for state in containers)
+            containers = [k for k in names if "container" in services[k]]
             providers = [k for k in names if services[k].get("profile") == "auth-provider"]
-            healthy += sum(health.get(k) == "READY" for k in providers)
+            if loading:
+                count = healthy = "?"
+            else:
+                count = sum(bool(states[key][0]) for key in watchdogs)
+                healthy = sum(infra.container_ready(states[k]) for k in containers)
+                healthy += sum(health.get(k) == "READY" for k in providers)
             title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
             if marked:
                 title = f" 선택 {len(marked)}  " + title
             if width >= 56:
                 title += f"    {updated}  ·  2s"
+            if inspection and not loading:
+                title = " 조회 중 ·" + title
             line(0, title, curses.A_BOLD | colors["title"])
             wide = width >= 56
             header = "    GROUP   SERVICE      PORT  MODE   TCP   OWN  HEALTH     PID"
@@ -1109,17 +1282,22 @@ def console(screen, services, logs, repositories=()):
                     tone = "ok" if child.listener else None
                 else:
                     arrow = ("▶" if key in folded else "▼") if len(members) > 1 else " "
-                    status = describe(states[key], services[key], targets.get(port), summary=True,
-                                      health=health.get(key, "-"))
+                    if key not in states:
+                        status = "...    ...   ...  ...        ..."
+                        badge = "..."
+                        tone = None
+                    else:
+                        state = states[key]
+                        status = describe(state, services[key], targets.get(port), summary=True,
+                                          health=health.get(key, "-"))
+                        badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
+                        tone = "warning" if key in health and health[key] != "READY" else status_tone(state, services[key])
                     if width >= 74:
                         text = f" {mark}{arrow} {services[key]['group']:7} {key:11} {port or '-':>5}  {status}"
                     else:
-                        state = states[key]
-                        badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
                         text = f" {mark}{arrow}{key[:11]:11} {port or '-':>5}  {status[:11]}"
                         if width >= 46:
                             text += f"  {badge}"
-                    tone = "warning" if key in health and health[key] != "READY" else status_tone(states[key], services[key])
                 if not child and key in marked:
                     text = "*" + text[1:]
                 if width >= 80:
@@ -1134,12 +1312,14 @@ def console(screen, services, logs, repositories=()):
                 line(2 + i - start, text, style)
             listener = targets.get(spec["port"])
             members = groups[name]
-            line(height - 7, f" {names.index(name) + 1}/{len(names)}  {name}   PID {len(members)}개",
+            pid_count = "조회 중" if name not in states else f"{len(members)}개"
+            line(height - 7, f" {names.index(name) + 1}/{len(names)}  {name}   PID {pid_count}",
                  curses.A_BOLD | colors["title"])
             if "container" in spec:
-                state = states[name]
-                line(height - 7, f" {name}  {state.phase}  {state.health}", curses.A_BOLD | colors["title"])
-                line(height - 6, f" Compose  {spec['project']} / {spec['container']}  {state.identity[:12]}")
+                identity = "" if name not in states else states[name].identity[:12]
+                summary = "조회 중" if name not in states else f"{states[name].phase}  {states[name].health}"
+                line(height - 7, f" {name}  {summary}", curses.A_BOLD | colors["title"])
+                line(height - 6, f" Compose  {spec['project']} / {spec['container']}  {identity}")
                 users = infra.dependents(name, services)
                 line(height - 5, " 연결 서비스  " + (", ".join(users) or "-"))
             elif selected:
@@ -1156,16 +1336,18 @@ def console(screen, services, logs, repositories=()):
             if len(tree) < rows:
                 line(height - 8, "─" * (width - 1), colors["title"])
             if not selected:
-                if "container" in spec:
+                if name not in checked:
+                    hint = f"조회 중 {len(checked)}/{len(names)}"
+                elif "container" in spec:
                     hint = infra.next_step(name, services, states)
                 else:
-                    hint = next(dependency_lines(name, services, states, health))
+                    hint = next(dependency_lines(name, services, checked, health))
                     if health.get(name) == "AUTH MODE":
                         hint = "기존 API 실행 중 · api Setup과 재기동 필요"
                     elif health.get(name) == "MODE!":
                         hint = "Vite 모드 불일치 · frontend 재기동 필요"
                     elif not infra.active(states[name]):
-                        reason, _ = infra.dependency_notice(name, "s", services, states, health)
+                        reason, _ = infra.dependency_notice(name, "s", services, checked, health)
                         hint = reason or hint + "  ·  s → y 시작"
                 line(height - 4, f" i 전체 시작 {stages[name]}단계 · " + hint, colors["title"])
             if job:
@@ -1173,7 +1355,8 @@ def console(screen, services, logs, repositories=()):
             if cancel is not None and progress:
                 message = progress[-1]
             style = colors["warning"] if pending else colors["title"] if job else message_style
-            line(height - 3, message or " ↑↓ 선택   ←→ 접기·펼치기   Enter 전환", curses.A_BOLD | (style if message else 0))
+            guide = " ↑↓ 이동 · 조회 후 조작 가능" if name not in checked else " ↑↓ 선택   ←→ 접기·펼치기   Enter 전환"
+            line(height - 3, message or guide, curses.A_BOLD | (style if message else 0))
             if pending:
                 prompt = " y 실행   그 외 취소"
                 if pending[3]:
@@ -1194,7 +1377,7 @@ def console(screen, services, logs, repositories=()):
                     controls = f" s 시작계획  x 종료계획  c 해제  ({len(marked)}개)"
                 else:
                     controls = " s 시작  r 재시작  x 종료  u Setup"
-                line(height - 2, controls)
+                line(height - 2, controls, curses.A_DIM if name not in checked else 0)
             if cancel is not None:
                 line(height - 2, " b 진행 보기  c 중단 요청")
             footer = " ? 도움말  l 로그" + ("" if job else "  q 닫기")
@@ -1204,8 +1387,15 @@ def console(screen, services, logs, repositories=()):
                 if wide:
                     footer += "  ? 도움말  l 로그"
             line(height - 1, footer, curses.A_REVERSE | colors["title"])
-            key = read_key(screen)
+            key = wait_for_input()
             if key in (-1, curses.KEY_RESIZE):
+                continue
+            if name not in states:
+                if key == ord("q") and not job:
+                    return
+                destination = navigation_index(key, index, len(tree), rows)
+                if destination is not None:
+                    selection = tree[destination]
                 continue
             char = chr(key) if 0 <= key < 256 else ""
             if pending:
@@ -1215,6 +1405,7 @@ def console(screen, services, logs, repositories=()):
                 message = "취소됨"
                 if char == "y":
                     started = time.monotonic()
+                    job_names = (name,)
                     job_label = "워크스페이스" if action == "w" else name
                     job_label += " " + actions.get(action, "Setup")
                     if action == "w":
@@ -1252,18 +1443,18 @@ def console(screen, services, logs, repositories=()):
                 elif char == "g":
                     marked = {k for k in names if services[k]["group"] == spec["group"]}
                 continue
-            if char in ("?", "h", "l", "i") or (char == "u" and not job):
+            if char in ("?", "h", "l", "i") or (char == "u" and not job and name in checked):
                 panel = {"u": "Setup", "l": "로그", "i": "의존성"}.get(char, "도움말")
                 offset = tab = history = log_refresh = 0
                 follow = True
                 continue
             if char == "q" and not job:
                 return
-            if key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")):
+            destination = navigation_index(key, index, len(tree), rows)
+            if destination is not None:
                 if not job:
                     message = ""
-                step = -1 if key in (curses.KEY_UP, ord("k")) else 1
-                selection = tree[(index + step) % len(tree)]
+                selection = tree[destination]
             elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_ENTER, 10, 13):
                 if len(members) > 1:
                     if key == curses.KEY_LEFT or (key != curses.KEY_RIGHT and name not in folded):
@@ -1274,6 +1465,8 @@ def console(screen, services, logs, repositories=()):
                 if not job:
                     message = ""
             elif char in actions and not job:
+                if name not in checked:
+                    continue
                 message_style = colors["warning"]
                 if selected:
                     if char != "x":
@@ -1284,7 +1477,7 @@ def console(screen, services, logs, repositories=()):
                         pending = char, states[name], selected, ""
                         message = f"PID {selected.pid} {selected.role} 개별 종료? [y/N]"
                     continue
-                reason, warning = infra.dependency_notice(name, char, services, states, health)
+                reason, warning = infra.dependency_notice(name, char, services, checked, health)
                 message = reason or unavailable(char, states[name], spec, listener)
                 if message:
                     continue
@@ -1298,7 +1491,7 @@ def console(screen, services, logs, repositories=()):
                 if char == "x" and "container" not in spec and not states[name][1] and listener:
                     verb = "종료 발행" if spec.get("profile") == "assets" else "종료"
                     message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
-            elif char == " ":
+            elif char == " " and inspection is None:
                 refresh = 0
 
 

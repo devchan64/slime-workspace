@@ -48,10 +48,11 @@ if args.action == "dev-commands":
                     print(f"  {label}  {display_command(spec[key])}")
     sys.exit(0)
 
-config = yaml.safe_load((root / "workspace.yaml").read_text())
+safe_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+config = yaml.load((root / "workspace.yaml").read_text(), Loader=safe_loader)
 local = root / "workspace.local.yaml"
 if local.is_file():
-    config["repositories"].update(yaml.safe_load(local.read_text())["repositories"])
+    config["repositories"].update(yaml.load(local.read_text(), Loader=safe_loader)["repositories"])
 
 if args.action in ("tui", "dev-status"):
     from dev_tui import main

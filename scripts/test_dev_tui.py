@@ -21,6 +21,372 @@ class ConsoleTest(unittest.TestCase):
         self.services = dev.load(root)
         self.spec = self.services["test"]
 
+    def test_service_list_visible_before_first_inspection(self):
+        from unittest.mock import Mock, patch
+
+        screen = Mock()
+        screen.getmaxyx.return_value = (10, 36)
+        screen.getch.return_value = ord("q")
+
+        def inspect(services, report):
+            screen.refresh.assert_called_once()
+            row = next(c.args[2] for c in screen.addnstr.call_args_list if c.args[0] == 2)
+            self.assertEqual(row.split()[:3], [">", "test", "59997"])
+            return {"test": (set(), set(), False)}, {}, {}
+
+        with patch.object(dev, "inspect_services", side_effect=inspect):
+            dev.console(screen, self.services, self.logs)
+
+    def test_initial_layout_matches_loaded_list(self):
+        from unittest.mock import Mock, patch
+
+        for width in (36, 60, 80, 110):
+            with self.subTest(width=width):
+                frames = []
+                screen = Mock()
+                screen.getmaxyx.return_value = (12, width)
+                screen.erase.side_effect = lambda: frames.append({})
+                screen.addnstr.side_effect = lambda y, x, text, *args: frames[-1].update({y: text})
+                screen.getch.return_value = ord("q")
+                states = {"test": (set(), set(), False)}
+                with patch.object(dev, "inspect_services", return_value=(states, {}, {})):
+                    dev.console(screen, self.services, self.logs)
+                first, last = frames[0], frames[-1]
+                self.assertIn("조회 중", first[5])
+                self.assertNotIn("조회 중", last[5])
+                self.assertEqual(first.keys(), last.keys())
+                for row in (1, 6, 7, 10, 11):
+                    self.assertEqual(first[row], last[row])
+                for value in ("test", "59997", ">"):
+                    self.assertEqual(first[2].index(value), last[2].index(value))
+
+    def test_initial_navigation_keeps_selection_and_ignores_actions(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        services = {f"svc{i}": self.spec for i in range(12)}
+        screen = Mock()
+        screen.getmaxyx.return_value = (16, 60)
+        release = Event()
+        keys = iter([dev.curses.KEY_END, dev.curses.KEY_HOME, dev.curses.KEY_NPAGE,
+                     ord("k"), dev.curses.KEY_DOWN, ord("r"), ord("y")])
+        selections = []
+
+        def inspect(_, report):
+            self.assertTrue(release.wait(3))
+            return {name: (set(), set(), False) for name in services}, {}, {}
+
+        def read():
+            detail = next(c.args[2] for c in reversed(screen.addnstr.call_args_list) if c.args[0] == 9)
+            if "조회 중" not in detail:
+                self.assertIn("8/12  svc7", detail)
+                return ord("q")
+            if release.is_set():
+                return -1
+            selections.append(detail.split()[1])
+            key = next(keys, -1)
+            if key == -1:
+                release.set()
+            return key
+
+        screen.getch.side_effect = read
+        with patch.object(dev, "inspect_services", side_effect=inspect), patch.object(dev, "confirmed_action") as action:
+            dev.console(screen, services, self.logs)
+        self.assertEqual(selections, ["svc0", "svc11", "svc0", "svc7", "svc6", "svc7", "svc7", "svc7"])
+        self.assertTrue(any("8/12  svc7" in call.args[2] for call in screen.addnstr.call_args_list))
+        action.assert_not_called()
+
+    def test_fast_row_visible_while_docker_and_first_probe_pending(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+        import time
+
+        services = self.infrastructure()
+        services = {"redis": services["redis"], "api": dict(self.spec), "assets": dict(self.spec, port=59998)}
+        services["assets"]["healthcheck"] = "/fast"
+        services["api"]["healthcheck"] = "/slow"
+        release = Event()
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        deadline = time.monotonic() + 3
+
+        def docker_rows():
+            self.assertTrue(release.wait(4))
+            return []
+
+        def probe(spec, state):
+            if spec["healthcheck"] == "/slow":
+                self.assertTrue(release.wait(4))
+            return Mock(detail="READY")
+
+        def read():
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("조회 결과가 화면에 표시되지 않았습니다.")
+            if not release.is_set() and "READY" in rows[4]:
+                self.assertIn("...", rows[2])
+                self.assertIn("...", rows[3])
+                self.assertIn("assets", rows[4])
+                release.set()
+            if release.is_set() and "READY" in rows[3] and "..." not in rows[2]:
+                return ord("q")
+            time.sleep(.002)
+            return -1
+
+        screen.getch.side_effect = read
+        with (
+            patch.object(dev, "processes", return_value=dict.fromkeys(services, ({123}, set()))) as processes,
+            patch.object(dev, "listening", return_value=True),
+            patch.object(dev, "listeners", return_value={}) as listeners,
+            patch.object(dev.infra, "docker_rows", side_effect=docker_rows) as docker,
+            patch.object(dev.infra, "probe", side_effect=probe),
+        ):
+            dev.console(screen, services, self.logs)
+        for query in (processes, listeners, docker):
+            query.assert_called_once()
+
+    def test_ready_service_can_start_during_unrelated_docker_query(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+        import time
+
+        services = {"test": self.spec, "redis": self.infrastructure()["redis"]}
+        off = (set(), set(), False)
+        release = Event()
+        executed = Event()
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        keys = iter("iqsy")
+        deadline = time.monotonic() + 3
+
+        def docker_rows():
+            self.assertTrue(release.wait(4))
+            return []
+
+        def perform(*args):
+            self.assertFalse(release.is_set())
+            self.assertEqual(args[:4], ("test", self.spec, "s", off))
+            executed.set()
+            return "시작 완료"
+
+        def read():
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("다른 서비스의 조회가 끝나기 전에 시작할 수 없습니다.")
+            if executed.is_set() and "시작 완료" in rows[15]:
+                release.set()
+                return ord("q")
+            if "OFF" in rows[2] or "의존성" in rows[0]:
+                key = next(keys, None)
+                if key == "y":
+                    self.assertIn("test 시작?", rows[15])
+                if key:
+                    return ord(key)
+            time.sleep(.002)
+            return -1
+
+        screen.getch.side_effect = read
+        with (
+            patch.object(dev, "processes", return_value={"test": off[:2]}),
+            patch.object(dev, "listening", return_value=False),
+            patch.object(dev, "listeners", return_value={}),
+            patch.object(dev.infra, "docker_rows", side_effect=docker_rows),
+            patch.object(dev, "perform", side_effect=perform) as action,
+        ):
+            dev.console(screen, services, self.logs)
+        action.assert_called_once()
+
+    def test_partial_dependency_checks_wait_only_for_affected_services(self):
+        services = {"db": self.spec, "api": dict(self.spec, requires=["db"]),
+                    "client": dict(self.spec, requires=["api"])}
+        states = {"api": (set(), set(), False)}
+        for action, missing in (("s", ["db"]), ("x", ["client"]), ("r", ["db", "client"])):
+            reason, warning = dev.infra.dependency_notice("api", action, services, states)
+            self.assertEqual(reason, "상태 조회 중 · " + ", ".join(missing))
+            self.assertFalse(warning)
+        self.assertIn("조회 중", " ".join(dev.dependency_lines("api", services, states)))
+
+    def test_health_checks_overlap_and_keep_service_names(self):
+        from threading import Barrier
+        from unittest.mock import Mock, patch
+
+        services = {name: dict(self.spec, healthcheck="/" + name) for name in ("api", "content")}
+        states = {name: ({123}, set(), True) for name in services}
+        ready = Barrier(2, timeout=2)
+
+        def probe(spec, state):
+            ready.wait()
+            return Mock(detail=spec["healthcheck"])
+
+        with (
+            patch.object(dev, "processes", return_value={k: v[:2] for k, v in states.items()}),
+            patch.object(dev, "listening", return_value=True),
+            patch.object(dev, "listeners", return_value={}),
+            patch.object(dev.infra, "probe", side_effect=probe),
+        ):
+            _, _, health = dev.inspect_services(services)
+        self.assertEqual(health, {"api": "/api", "content": "/content"})
+
+    def test_periodic_refresh_keeps_old_row_until_its_result_arrives(self):
+        import time
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        services = {"slow": self.spec, "fast": dict(self.spec, port=59998)}
+        off = (set(), set(), False)
+        running = ({123}, {123}, True)
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        release = Event()
+        deadline = time.monotonic() + 3
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+
+        def inspect(_, report):
+            if clock.monotonic() == 0:
+                return {"slow": running, "fast": off}, {}, {"slow": "READY", "fast": "SETUP"}
+            report("fast", running, None, "READY")
+            self.assertTrue(release.wait(4))
+            report("slow", off, None, None)
+            return {"slow": off, "fast": running}, {}, {"fast": "READY"}
+
+        def read():
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("정기 갱신 중 먼저 완료된 행이 표시되지 않았습니다.")
+            if clock.monotonic() == 0 and "SETUP" in rows[3]:
+                if ">" in rows[2]:
+                    return ord("j")
+                clock.monotonic.return_value = 2
+            elif "READY" in rows[3]:
+                self.assertIn(">", rows[3])
+                self.assertIn("123", rows[3])
+                if not release.is_set():
+                    self.assertIn("READY", rows[2])
+                    self.assertIn("123", rows[2])
+                    self.assertNotIn("SETUP", rows[3])
+                    release.set()
+                elif "OFF" in rows[2]:
+                    self.assertNotIn("123", rows[2])
+                    self.assertNotIn("READY", rows[2])
+                    return ord("q")
+            time.sleep(.002)
+            return -1
+
+        screen.getch.side_effect = read
+        with patch.object(dev, "time", clock), patch.object(dev, "inspect_services", side_effect=inspect) as check:
+            dev.console(screen, services, self.logs)
+        self.assertEqual(check.call_count, 2)
+
+    def test_periodic_refresh_allows_ready_actions_before_slow_service(self):
+        import time
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        services = {"slow": self.spec, "fast": dict(self.spec, port=59998)}
+        off = (set(), set(), False)
+        running = ({123}, {123}, True)
+        release = Event()
+        executed = Event()
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        keys = iter("syjmsqcsy")
+        deadline = time.monotonic() + 3
+
+        def inspect(_, report):
+            if clock.monotonic() and not executed.is_set():
+                report("fast", off, None, None)
+                self.assertTrue(release.wait(4))
+            return {"slow": off, "fast": running}, {}, {}
+
+        def perform(name, spec, action, expected, logs, target):
+            self.assertFalse(release.is_set())
+            self.assertEqual((name, action, expected), ("fast", "s", off))
+            executed.set()
+            return "시작 완료"
+
+        def read():
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("정기 갱신 중 조작이 완료되지 않았습니다.")
+            if not clock.monotonic() and "123" in rows[3]:
+                clock.monotonic.return_value = 2
+            elif executed.is_set() and "시작 완료" in rows[15]:
+                release.set()
+                return ord("q")
+            elif "OFF" in rows[3] or "일괄 계획" in rows[0]:
+                key = next(keys, None)
+                if key == "q":
+                    self.assertIn("일괄 계획", rows[0])
+                    self.assertIn("fast", rows[3])
+                if key == "y":
+                    if ">" in rows[2]:
+                        self.assertNotIn("[y/N]", rows[15])
+                    else:
+                        self.assertIn("fast 시작?", rows[15])
+                if key:
+                    return ord(key)
+            time.sleep(.002)
+            return -1
+
+        screen.getch.side_effect = read
+        with (
+            patch.object(dev, "time", clock),
+            patch.object(dev, "inspect_services", side_effect=inspect),
+            patch.object(dev, "snapshot", return_value={"fast": off}) as snapshot,
+            patch.object(dev, "perform", side_effect=perform) as action,
+        ):
+            dev.console(screen, services, self.logs)
+        snapshot.assert_called_once_with({"fast": services["fast"]})
+        action.assert_called_once()
+
+    def test_navigation_during_slow_refresh(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        services = {f"svc{i}": self.spec for i in range(6)}
+        states = {name: (set(), set(), False) for name in services}
+        started, release = Event(), Event()
+        screen = Mock()
+        screen.getmaxyx.return_value = (11, 90)
+        keys = iter([32, 32, dev.curses.KEY_NPAGE, dev.curses.KEY_END,
+                     dev.curses.KEY_PPAGE, dev.curses.KEY_HOME, ord("q")])
+        selections = []
+
+        def inspect(_, report):
+            if selections:
+                started.set()
+                self.assertTrue(release.wait(3))
+            return states, {}, {}
+
+        def read():
+            if selections:
+                self.assertTrue(started.wait(2))
+            else:
+                self.assertGreater(screen.timeout.call_args.args[0], 1000)
+            rows = screen.addnstr.call_args_list
+            selections.append(next(c.args[2].split()[1] for c in reversed(rows) if c.args[0] == 4))
+            key = next(keys)
+            if key == ord("q"):
+                release.set()
+            return key
+
+        screen.getch.side_effect = read
+        with patch.object(dev, "inspect_services", side_effect=inspect) as check:
+            dev.console(screen, services, self.logs)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(selections, ["svc0", "svc0", "svc0", "svc2", "svc5", "svc3", "svc0"])
+
     def state(self):
         return dev.snapshot(self.services)["test"]
 
@@ -93,7 +459,8 @@ with socket.socket() as sock:
         screen.getmaxyx.return_value = (24, 44)
         screen.getch.side_effect = [dev.curses.KEY_LEFT, dev.curses.KEY_RIGHT, 10, 10,
                                     *map(ord, "jjrsxnq")]
-        with patch.object(dev, "snapshot", return_value={"test": state}), \
+        with patch.object(dev, "processes", return_value={"test": state[:2]}), \
+             patch.object(dev, "listening", return_value=state[2]), \
              patch.object(dev, "listeners", return_value={self.spec["port"]: target}), \
              patch.object(dev, "service_processes", return_value=rows), \
              patch.object(dev, "stop_child") as stop, patch.object(dev, "perform") as perform:
@@ -145,7 +512,8 @@ with socket.socket() as sock:
         def stop(*args):
             finished.set()
             return "종료됨"
-        with patch.object(dev, "snapshot", return_value={"test": state}), \
+        with patch.object(dev, "processes", return_value={"test": state[:2]}), \
+             patch.object(dev, "listening", return_value=state[2]), \
              patch.object(dev, "service_processes", return_value=rows), \
              patch.object(dev, "stop_child", side_effect=stop) as child, patch.object(dev, "perform") as group:
             dev.console(screen, self.services, self.logs)

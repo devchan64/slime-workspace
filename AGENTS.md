@@ -7,7 +7,6 @@
 | 저장소 | 역할 |
 |---|---|
 | slime-server | 공통 실행 코드와 공개 게임 배포본의 소유 저장소. SQLite 샘플과 PostgreSQL 운영 경로를 분리한다. |
-| slime-server-private | 아카이브 준비 대상. 전환 전까지 기존 운영과 발행을 유지하고 신규 공통 기능은 slime-server에서 관리한다. |
 | slime-backend | 비공개 아카이브 준비 대상. 기존 이력과 미커밋 작업을 보존한다. |
 | slime-workflow | 맵 편집기와 스냅샷 등 개발·관리 도구 |
 | slime-assets | 등록된 에셋 원본과 소유 레포를 명시한 레지스트리 |
@@ -18,13 +17,15 @@
 | slime-lore | 세계관·가람편 장면 원고·이야기와 검수 기록의 비공개 원본. |
 | slime-system-docs | 비공개 시스템 명세·SYS 등록부·수식 원장 원본. system/과 ssot/에서 관리한다. |
 
-신규 세계관·서사 문서는 `slime-lore`, 게임 규칙·시스템 명세는 `slime-system-docs`에서 작성한다. 기존 자료는 문서별 이관이 완료될 때까지 기존 위치 한 곳에서만 수정한다. 공개 게임의 배포 입력과 발행 도구는 slime-server에서 관리한다. 편집 DB의 쓰기 및 종료 발행은 별도 전환 전까지 기존 소유 경로를 유지한다.
+신규 세계관·서사 문서는 `slime-lore`, 게임 규칙·시스템 명세는 `slime-system-docs`에서 작성한다. 기존 자료는 문서별 이관이 완료될 때까지 기존 위치 한 곳에서만 수정한다. 공개 게임의 배포 입력과 발행 도구는 slime-server에서 관리한다. 편집 DB 쓰기와 종료 발행은 독립 콘텐츠 편집 서비스(`.private/content-studio/`)에서 담당한다. 관리 도구의 `SLIME_SERVER_REFERENCE_ROOT`는 읽기 전용 참조본이다.
 
 공개판의 완료 기준은 공개 저장소만 받은 사용자가 공개 샘플 월드로 서버와 worker를 기동하고, 공개 클라이언트에서 로그인·월드 진입·플레이·결과 저장까지 수행하는 것이다. 공개 서버가 기본 인증과 권한 검사를 제공한다. 공식 운영판은 검증한 공개 코어에 비공개 보호 계층과 공식 데이터를 결합한다.
 
 공식 맵의 소비자 잠금 파일은 `slime-server/map-data.lock.yaml`이다. 공개 미리보기는 `slime-frontend/src/dev/community-battlefield.json`을 읽는다. 공개 코드의 설치·검증 절차는 비공개 저장소 접근 없이 실행할 수 있게 유지한다.
 
-`backend-archive-prep/`의 번들·패치·미추적 파일 보관본은 비공개 자료다. 현재 전환 범위는 로컬 작업이며 원격 아카이브 전환, 공개 게시 및 운영 배포는 보류 중이다.
+`backend-archive-prep/`의 번들·패치·미추적 파일 보관본은 비공개 자료다. slime-backend의 원격 아카이브 전환과 공개 게시 및 운영 배포는 보류 중이다.
+
+`slime-server-private`은 원격 아카이브와 로컬 삭제가 완료됐다. 설치·실행·검사에 기존 체크아웃을 요구하지 않는다. `server-private-archive-prep/`의 최종 백업(`p0-r17`, `p0-r18`, `p0-r19`)과 삭제 검증 기록(`cleanup`)은 비공개로 보존한다.
 
 ## 함수 단위 온보딩과 코드 컨벤션
 

@@ -16,6 +16,16 @@ LOCK_FILE = "workspace.lock.yaml"
 VERIFIED = "verified"
 COMMIT_ID = re.compile("[0-9a-f]{40}")
 SETUP = "setup"
+STATUS = "status"
+BRANCH = "branch"
+REPOSITORY_NAME = re.compile(r"slime-[a-z0-9-]+")
+REPOSITORY_OWNER = "devchan64"
+GIT_METADATA = ".git"
+REMOTE_SUFFIX = ".git"
+GIT_REMOTE = "origin"
+GIT_HEAD = "HEAD"
+HTTPS_PREFIX = "https://github.com/"
+REMOTE_PREFIXES = (HTTPS_PREFIX, "git@github.com:", "ssh://git@github.com/")
 REPOSITORIES = "repositories"
 LOCK_STATUS = "status"
 LOCK_COMMITS = "commits"
@@ -37,7 +47,7 @@ def read_locked_commits(path, repositories):
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(allow_abbrev=False)
-parser.add_argument("action", choices=["status", SETUP, "tui", "dev-status", "dev-commands"])
+parser.add_argument("action", choices=[STATUS, SETUP, "tui", "dev-status", "dev-commands"])
 parser.add_argument("--locked", action="store_true")
 args = parser.parse_args()
 if args.locked and args.action != SETUP:
@@ -109,38 +119,50 @@ def clone_locked(path, url, commit):
         checkout.rename(path)
 
 
-def inspect(name, repo):
-    if not re.fullmatch(r"slime-[a-z0-9-]+", name) or repo != f"devchan64/{name}":
+def ensure_repository_checkout(name: str, repo: str, expected: str | None) -> Path:
+    """상태 조회는 미설치를 보고한다. 설치도 기존 경로를 덮어쓰지 않는다."""
+    if not REPOSITORY_NAME.fullmatch(name) or repo != f"{REPOSITORY_OWNER}/{name}":
         raise ValueError("저장소 설정 확인 필요")
     path = root / name
-    expected = locked_commits.get(name)
     if path.is_symlink():
         raise ValueError("심볼릭 링크 확인 필요")
-    if not path.exists():
-        if args.action == "status":
-            raise ValueError("미설치")
-        url = f"https://github.com/{repo}.git"
-        if expected:
-            clone_locked(path, url, expected)
-        else:
-            git(root, "clone", "--branch", config["branch"], url, name)
-    if not (path / ".git").exists() or Path(git(path, "rev-parse", "--show-toplevel")) != path:
+    if path.exists():
+        return path
+    if args.action == STATUS:
+        raise ValueError("미설치")
+    url = f"{HTTPS_PREFIX}{repo}{REMOTE_SUFFIX}"
+    if expected:
+        clone_locked(path, url, expected)
+    else:
+        git(root, "clone", "--branch", config[BRANCH], url, name)
+    return path
+
+
+def verify_checkout_origin(path: Path, repo: str) -> None:
+    if not (path / GIT_METADATA).exists() or Path(git(path, "rev-parse", "--show-toplevel")) != path:
         raise ValueError("독립 저장소 확인 필요")
-    origin = git(path, "remote", "get-url", "origin").removesuffix(".git")
-    if origin not in (f"https://github.com/{repo}", f"git@github.com:{repo}", f"ssh://git@github.com/{repo}"):
+    origin = git(path, "remote", "get-url", GIT_REMOTE).removesuffix(REMOTE_SUFFIX)
+    if origin not in {prefix + repo for prefix in REMOTE_PREFIXES}:
         raise ValueError("origin 확인 필요")
-    branch = git(path, "rev-parse", "--abbrev-ref", "HEAD")
-    head = git(path, "rev-parse", "--short", "HEAD")
+
+
+def inspect_workspace_repository(name: str, repo: str) -> None:
+    """잠금 불일치도 현재 상태를 출력한 뒤 보고하며 기존 작업은 유지한다."""
+    expected = locked_commits.get(name)
+    path = ensure_repository_checkout(name, repo, expected)
+    verify_checkout_origin(path, repo)
+    branch = git(path, "rev-parse", "--abbrev-ref", GIT_HEAD)
+    head = git(path, "rev-parse", "--short", GIT_HEAD)
     dirty = git(path, "status", "--porcelain")
     print(name, branch, head, "변경 있음" if dirty else "깨끗함")
-    if expected and (git(path, "rev-parse", "HEAD") != expected or dirty):
+    if expected and (git(path, "rev-parse", GIT_HEAD) != expected or dirty):
         raise ValueError(f"잠금 기준 {expected}과 다릅니다. 기존 작업은 유지했습니다.")
 
 
 failed = False
 for name, repo in config[REPOSITORIES].items():
     try:
-        inspect(name, repo)
+        inspect_workspace_repository(name, repo)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(name, error, file=sys.stderr)
         failed = True

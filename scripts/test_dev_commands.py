@@ -428,6 +428,16 @@ exec "$REAL_GIT" "$@"
         return subprocess.run([sys.executable, "source/workspace.py", "setup", "--locked"],
                               cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15)
 
+    def test_status_reports_missing_without_cloning(self):
+        (self.root / "workspace.local.yaml").unlink()
+        result = subprocess.run(
+            [sys.executable, "source/workspace.py", "status"],
+            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("미설치", result.stderr)
+        self.assertFalse(self.checkout.exists())
+
     def test_pin_and_preserve_existing_files(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)

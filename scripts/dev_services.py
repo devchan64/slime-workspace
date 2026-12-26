@@ -345,6 +345,21 @@ def setup_hint(name, spec):
     return f"{name} Setup 필요 · u → d → y"
 
 
+GAME_REQUIREMENTS = ("requirements.txt", "requirements-postgres.txt")
+ENGINE_CHECKSUMS = "vendor/SHA256SUMS"
+ENGINE_WHEEL = "vendor/slime_engine-*.whl"
+
+
+def game_setup_matches(root: Path, record: Path) -> bool:
+    """dev_game.sh가 기록한 순서와 파일명까지 대조한다. 기록에 적힌 임의 경로는 열지 않는다."""
+    wheels = list(root.glob(ENGINE_WHEEL))
+    if len(wheels) != 1:
+        return False
+    inputs = (*GAME_REQUIREMENTS, ENGINE_CHECKSUMS, wheels[0].relative_to(root).as_posix())
+    expected = [f"{sha256((root / name).read_bytes()).hexdigest()}  {name}" for name in inputs]
+    return record.read_text().splitlines() == expected
+
+
 def needs_setup(spec, *, game_only=False):
     root = spec["cwd"]
     if any(item.required for item in workflow_setup_issues(spec)):
@@ -360,8 +375,11 @@ def needs_setup(spec, *, game_only=False):
                     return True
             except OSError:
                 return True
-        inputs = ["requirements.txt", "requirements-postgres.txt"]
         if not all((folder / f).is_file() for f in ("api","worker")):
+            return True
+        try:
+            return not (root / ".venv/bin/python").is_file() or not game_setup_matches(root, record)
+        except (OSError, UnicodeError):
             return True
     elif spec.get("setup_record"):
         record = root / spec["setup_record"]

@@ -23,6 +23,25 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도�
 
 `doctor`는 선택한 경로에 필요한 도구와 파일을 읽고 Docker 연결을 확인합니다. 설치하거나 서비스를 시작하지 않습니다. `[필요]`가 있으면 안내된 절차를 마친 뒤 다시 실행하세요. 이 검사는 파일 존재 여부와 모드 등 사전 조건만 확인합니다. 기동 후에는 SQLite 샘플은 서버 폴더의 `docker compose ps`, TUI 서비스는 루트의 `./slime.sh dev-status`로 확인하세요.
 
+## 코드 변경을 시작할 때
+
+먼저 [공통 작업 지침](AGENTS.md)과 변경할 저장소의 `AGENTS.md`를 읽습니다. 아래 경로는 각 저장소의 루트 기준입니다. 설치와 실행이 목적이라면 [시작하기](#시작하기)로 이동하세요.
+
+| 변경할 동작 | 처음 읽을 코드 | 변경 전후에 대조할 내용 |
+|---|---|---|
+| 설치·버전 고정·기동 준비 | [저장소 목록](workspace.yaml) → [설치와 잠금 확인](scripts/workspace.py) → [준비 검사](scripts/doctor.py) | [고정 커밋](workspace.lock.yaml)과 실제 체크아웃을 구분합니다. [환경 준비 검사 사례](scripts/test_game_setup.py)에서 변경 후 다시 설치해야 하는 조건을 확인합니다. |
+| 로그인·화면·터미널 | [프론트엔드 업무별 안내](https://github.com/devchan64/slime-frontend/blob/main/docs/onboarding.md) → `src/main.tsx` 또는 `scripts/text-client.mjs` | 실행 모드와 상태 소유자를 확인합니다. 세션 전환 중 지연된 응답이 새 캐릭터에 반영되는지, 재시도에 원래 요청이 쓰이는지 확인합니다. |
+| 게임 명령·저장·정산 | [서버 코드 안내](https://github.com/devchan64/slime-server/blob/main/README.md#서버-코드를-처음-읽을-때) → `app/community_world.py` 또는 `app/application/` | SQLite 샘플에서는 탐사 접수와 정산을 나눠 봅니다. `tests/test_community_receipts.py`에서 재접속과 중복 지급 방지를 확인합니다. PostgreSQL의 도메인 의존 방향은 `tests/test_domain_boundaries.py`에서 확인합니다. |
+| 공용 계산·렌더링 | [엔진 패키지 안내](https://github.com/devchan64/slime-engine/blob/main/README.md) → `python/slime_engine/` 또는 `src/` | 게임별 입력은 호출부에서 찾습니다. 전투 이동은 `python/tests/test_battle_routes.py`, 공개 모듈 경계는 `tests/entrypoints.test.mjs`에서 확인합니다. |
+| 에셋 조회·등록·발행 | [에셋 서비스 안내](https://github.com/devchan64/slime-assets/blob/main/asset_service/ONBOARDING.md) → `asset_service/ledger_sync.py` | `run_local_ledger_sync`가 읽는 DB·파일 이력과 발행 대기 상태를 `asset_service/test_ledger_sync.py`에서 대조합니다. 조회와 발행의 부작용을 구분합니다. |
+| 관리 화면·제작 명령 | [관리 UI 안내](https://github.com/devchan64/slime-workflow/blob/main/docs/management-ui.md) → `gui/managementCommand.js` → `workflow/common/management_gateway.py` | `execute_management_command`의 서비스 선택과 실패 응답을 `workflow/tests/test_management_dispatch.py`에서 확인합니다. |
+
+여러 저장소에 걸친 변경은 다음 순서로 검토합니다.
+
+1. 사용자 입력에서 출발해 실제 값을 쓰는 함수를 찾습니다. 요청이 실패했을 때 이미 저장된 값과 다시 실행할 수 있는 단계를 기록합니다.
+2. 값의 소유 저장소에서 정상 처리와 실패·재시도를 먼저 확인합니다. 예를 들어 이동 제한을 바꿀 때는 서버가 전달하는 맵 설정과 엔진의 이동 판정을 구분합니다.
+3. 소비자가 사용하는 API 응답, 발행본 또는 잠금 버전으로 연결을 확인합니다. 렌더러는 엔진 → 프론트엔드의 `packages/` → 관리 도구 순서로 따라갑니다. 생성물의 수정 위치는 원본 저장소에서 찾습니다.
+
 ## 시작하기
 
 Linux에서 Git과 Python 3.10 이상의 venv·pip를 준비합니다. 서버까지 개발하려면 Python 3.12 이상을 권장합니다. 공개 플레이에는 Docker Compose와 Node.js 22, npm도 필요합니다. 아래 명령은 새 셸에서 시작합니다.

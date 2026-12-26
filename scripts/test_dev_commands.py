@@ -378,3 +378,74 @@ class ShellCommandCaseTest(unittest.TestCase):
             self.assertEqual(run("DeV-CoMmAnDs"), "scripts/workspace.py dev-commands")
             self.assertEqual(run("DOCTOR", "GaMe"), "scripts/doctor.py game")
             self.assertEqual(run("DoCtOr"), "scripts/doctor.py")
+
+
+class LockedSetupTest(unittest.TestCase):
+    """실제 Git 복제만 임시 로컬 원본으로 연결한다."""
+
+    def setUp(self):
+        import os
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.checkout = self.root / "slime-server"
+        self.lock = self.root / "workspace.lock.yaml"
+        self.source = self.root / "source"
+        self.source.mkdir()
+        shutil.copy(Path(__file__).with_name("workspace.py"), self.source)
+        (self.root / "workspace.yaml").write_text(
+            "branch: main\nrepositories:\n  slime-server: devchan64/slime-server\n")
+        (self.root / "workspace.local.yaml").write_text("invalid: true\n")
+        self.git("init", "-q")
+        self.git("add", "workspace.py")
+        self.commit("first")
+        self.pinned = self.git("rev-parse", "HEAD")
+        self.commit("second")
+        self.write_lock(self.pinned)
+        real_git = shutil.which("git")
+        wrapper = self.root / "git"
+        wrapper.write_text("""#!/bin/sh
+if [ "$4" = clone ]; then
+    exec "$REAL_GIT" -c "url.$SOURCE.insteadOf=https://github.com/devchan64/slime-server.git" "$@"
+fi
+exec "$REAL_GIT" "$@"
+""")
+        wrapper.chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
+                        SOURCE=str(self.source), REAL_GIT=real_git, GIT_ALLOW_PROTOCOL="file")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.source, text=True).strip()
+
+    def commit(self, message):
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message)
+
+    def write_lock(self, commit):
+        self.lock.write_text(yaml.safe_dump(dict(status="verified", commits={"slime-server": commit})))
+
+    def install(self):
+        return subprocess.run([sys.executable, "source/workspace.py", "setup", "--locked"],
+                              cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15)
+
+    def test_pin_and_preserve_existing_files(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("-C", self.checkout, "rev-parse", "HEAD"), self.pinned)
+        self.assertEqual(self.install().returncode, 0)
+        self.write_lock(self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.install().returncode, 1)
+        self.assertEqual(self.git("-C", self.checkout, "rev-parse", "HEAD"), self.pinned)
+        self.write_lock(self.pinned)
+        work = self.checkout / "workspace.py"
+        work.write_text("local edit")
+        self.assertEqual(self.install().returncode, 1)
+        self.assertEqual(work.read_text(), "local edit")
+
+    def test_reject_invalid_or_unavailable_pin(self):
+        self.write_lock("main")
+        self.assertEqual(self.install().returncode, 2)
+        self.assertFalse(self.checkout.exists())
+        self.write_lock("f" * 40)
+        self.assertEqual(self.install().returncode, 1)
+        self.assertFalse(self.checkout.exists())

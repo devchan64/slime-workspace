@@ -26,6 +26,7 @@ case $action in
   dev-status  개발 서비스 상태 조회
   status      저장소 상태 조회
   setup       누락된 저장소 복제 및 검사
+  setup --locked  공개 저장소만 검증된 커밋으로 복제 및 검사
 
 처음 실행  README.md의 시작하기 → ./slime.sh setup → ./slime.sh doctor sample
 공개 샘플은 Docker Compose로 실행합니다. TUI는 PostgreSQL 개발용입니다.

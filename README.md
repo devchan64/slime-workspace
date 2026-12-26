@@ -44,6 +44,8 @@ python3 -c 'from yaml import CSafeLoader'
 
 `status`는 origin을 확인하고 브랜치, 커밋, 변경 여부를 표시합니다. 등록된 저장소가 없거나 로컬 origin 주소가 예상과 다르면 종료 코드 1을 반환합니다. 원격 접속 여부와 최신 커밋은 확인하지 않습니다. 기존 저장소의 업데이트는 각 폴더에서 변경 사항을 확인한 뒤 개별적으로 진행하세요.
 
+통합 검증한 공개 저장소 5개의 버전을 재현하려면 새 작업 폴더에서 위 설치 명령 중 `./slime.sh setup` 대신 `./slime.sh setup --locked`를 실행하세요. [잠금 파일](workspace.lock.yaml)에 기록한 커밋이 각 원격 저장소에 있어야 합니다. 누락된 저장소는 해당 커밋으로 복제합니다(detached HEAD). `workspace.local.yaml`의 추가 저장소는 제외합니다. 기존 폴더는 변경하지 않으며 커밋이 다르거나 미커밋 작업이 있으면 종료 코드 1을 반환합니다. 잠금 파일은 공개 샘플 빌드, SQLite 탐사 정산·재접속, 엔진, 게임 발행과 맵·삽화 원본 검사를 통과한 조합으로 갱신합니다.
+
 첫 설치 후 새 터미널에서는 워크스페이스 루트로 이동해 `. .venv/bin/activate`를 실행합니다. `slime.sh`는 이 환경을 자동으로 찾지만 직접 실행하는 npm 명령은 현재 셸의 python3를 사용합니다. 위 import가 실패하면 LibYAML 지원 PyYAML을 설치한 뒤 진행하세요.
 
 ## 공개 SQLite 샘플
@@ -272,7 +274,7 @@ services:
 | [workspace.yaml](workspace.yaml) | 기본 공개 저장소 5개와 신규 복제 브랜치 |
 | `workspace.local.yaml` | `setup`과 `status`가 관리할 저장소를 기본 목록에 추가 |
 | `dev.local.yaml` | TUI와 `dev-commands`, `dev-status`의 기본 서비스 목록 전체를 교체 |
-| [workspace.lock.yaml](workspace.lock.yaml) | 통합 검증한 커밋 조합을 기록하는 파일. 현재 `pending`이며 `setup`은 잠금 파일을 적용하지 않음 |
+| [workspace.lock.yaml](workspace.lock.yaml) | 통합 검증한 커밋 조합을 기록하는 파일. `setup --locked`로 적용 |
 
 두 로컬 설정과 하위 저장소는 루트 Git 추적 대상에서 제외됩니다. `slime.sh`는 루트의 `.venv`를 우선 사용합니다. 인수 없이 실행하면 TUI가 열리고, `./slime.sh --help`로 명령 목록을 확인할 수 있습니다.
 

@@ -1,3 +1,8 @@
 # 통합 검증을 통과한 커밋 조합만 기록한다.
-status: pending
-commits: {}
+status: verified
+commits:
+  slime-frontend: ea9040691672c4aab45c7b4e4cd624124bcba0f7
+  slime-server: 6eb84a73e086073d8899b65a6342f4332db344b0
+  slime-assets: 896a39fdcd22a0f965928c841345371ad1f1b652
+  slime-engine: c06095824739b9bb2ae39deaa4c7bb76d27e7afa
+  slime-workflow: d552b2a625a1f645366394b0fc4269be7e4c90d5

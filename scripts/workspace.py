@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 try:
     import yaml
@@ -11,10 +12,36 @@ except ImportError:
     sys.exit("PyYAML을 불러올 수 없습니다. README.md의 시작하기에서 가상환경을 준비하고 "
              ".venv/bin/python -m pip install PyYAML==6.0.3 을 실행하세요.")
 
+LOCK_FILE = "workspace.lock.yaml"
+VERIFIED = "verified"
+COMMIT_ID = re.compile("[0-9a-f]{40}")
+SETUP = "setup"
+REPOSITORIES = "repositories"
+LOCK_STATUS = "status"
+LOCK_COMMITS = "commits"
+
+
+def read_locked_commits(path, repositories):
+    """잘못된 잠금 파일은 첫 복제 전에 거절한다."""
+    payload = yaml.safe_load(path.read_text())
+    if not isinstance(payload, dict) or payload.get(LOCK_STATUS) != VERIFIED:
+        raise ValueError("통합 검증 상태를 확인하세요.")
+    commits = payload.get(LOCK_COMMITS)
+    if not isinstance(commits, dict) or commits.keys() != repositories.keys():
+        raise ValueError("공개 저장소 목록이 일치하지 않습니다.")
+    for name, commit in commits.items():
+        if not isinstance(commit, str) or not COMMIT_ID.fullmatch(commit):
+            raise ValueError(f"{name} 커밋 ID를 확인하세요.")
+    return commits
+
+
 root = Path(__file__).resolve().parents[1]
-parser = argparse.ArgumentParser()
-parser.add_argument("action", choices=["status", "setup", "tui", "dev-status", "dev-commands"])
+parser = argparse.ArgumentParser(allow_abbrev=False)
+parser.add_argument("action", choices=["status", SETUP, "tui", "dev-status", "dev-commands"])
+parser.add_argument("--locked", action="store_true")
 args = parser.parse_args()
+if args.locked and args.action != SETUP:
+    parser.error("--locked는 setup에서만 사용할 수 있습니다.")
 if args.action == "dev-commands":
     from dev_tui import ServiceConfigError, load
     from dev_services import batch_steps, dependency_labels, display_command
@@ -51,12 +78,18 @@ if args.action == "dev-commands":
 safe_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 config = yaml.load((root / "workspace.yaml").read_text(), Loader=safe_loader)
 local = root / "workspace.local.yaml"
-if local.is_file():
-    config["repositories"].update(yaml.load(local.read_text(), Loader=safe_loader)["repositories"])
+locked_commits = {}
+if args.locked:
+    try:
+        locked_commits = read_locked_commits(root / LOCK_FILE, config[REPOSITORIES])
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(f"{LOCK_FILE} 오류 — {error}")
+elif local.is_file():
+    config[REPOSITORIES].update(yaml.load(local.read_text(), Loader=safe_loader)[REPOSITORIES])
 
 if args.action in ("tui", "dev-status"):
     from dev_tui import main
-    sys.exit(main(root, args.action == "dev-status", config["repositories"]))
+    sys.exit(main(root, args.action == "dev-status", config[REPOSITORIES]))
 
 
 def git(path, *args):
@@ -65,16 +98,32 @@ def git(path, *args):
     ).strip()
 
 
+def clone_locked(path, url, commit):
+    """지정한 커밋을 받을 수 없으면 설치 경로를 남기지 않는다."""
+    with TemporaryDirectory(dir=root) as temporary:
+        checkout = Path(temporary) / path.name
+        git(root, "clone", "--no-checkout", url, checkout)
+        git(checkout, "checkout", "--detach", commit)
+        if path.exists() or path.is_symlink():
+            raise ValueError("복제 중 대상 폴더가 생성되었습니다.")
+        checkout.rename(path)
+
+
 def inspect(name, repo):
     if not re.fullmatch(r"slime-[a-z0-9-]+", name) or repo != f"devchan64/{name}":
         raise ValueError("저장소 설정 확인 필요")
     path = root / name
+    expected = locked_commits.get(name)
     if path.is_symlink():
         raise ValueError("심볼릭 링크 확인 필요")
     if not path.exists():
         if args.action == "status":
             raise ValueError("미설치")
-        git(root, "clone", "--branch", config["branch"], f"https://github.com/{repo}.git", name)
+        url = f"https://github.com/{repo}.git"
+        if expected:
+            clone_locked(path, url, expected)
+        else:
+            git(root, "clone", "--branch", config["branch"], url, name)
     if not (path / ".git").exists() or Path(git(path, "rev-parse", "--show-toplevel")) != path:
         raise ValueError("독립 저장소 확인 필요")
     origin = git(path, "remote", "get-url", "origin").removesuffix(".git")
@@ -84,10 +133,12 @@ def inspect(name, repo):
     head = git(path, "rev-parse", "--short", "HEAD")
     dirty = git(path, "status", "--porcelain")
     print(name, branch, head, "변경 있음" if dirty else "깨끗함")
+    if expected and (git(path, "rev-parse", "HEAD") != expected or dirty):
+        raise ValueError(f"잠금 기준 {expected}과 다릅니다. 기존 작업은 유지했습니다.")
 
 
 failed = False
-for name, repo in config["repositories"].items():
+for name, repo in config[REPOSITORIES].items():
     try:
         inspect(name, repo)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

@@ -8,6 +8,14 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_database_domain_labels(self):
+        self.assertEqual(dev.service_label("postgres", 19), "content-db-postgres")
+        self.assertEqual(dev.service_label("redis", 19), "content-db-redis")
+        self.assertEqual(dev.service_label("game-db", 19), "game-db-postgres")
+        self.assertEqual(dev.service_label("asset-db", 19), "asset-db-postgres")
+        self.assertEqual(dev.service_label("postgres", 11), "postgres")
+        self.assertEqual(dev.service_label("worker", 19), "worker")
+
     def test_footer_fits_terminal_and_tracks_selection(self):
         for width in (36, 44, 55, 56, 72, 83, 100):
             for marked in (True, False):
@@ -931,6 +939,100 @@ with socket.socket() as sock:
             "import sys; assert sys.argv[1:] == ['setup']; sys.exit(3)"
         )
         self.assertIn("실패 (3)", dev.run_setup(self.logs, "test", self.spec, "w"))
+
+    def test_install_missing_protects_running_services_and_stale_plans(self):
+        from unittest.mock import patch
+        root = self.logs.parent
+        launcher = root / "scripts/workflow.sh"
+        launcher.parent.mkdir()
+        launcher.touch(mode=0o755)
+        self.spec["command"] = ["./scripts/workflow.sh", "gateway", "--watch"]
+        steps = dev.infra.workflow_install_plan(self.spec)
+        self.assertEqual([step.label for step in steps], ["management", "hermes-mcp"])
+        off = (set(), set(), False)
+        with patch.object(dev, "snapshot", return_value={"test": (set(), set(), True)}) as snap, \
+             patch.object(dev.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "사용 중"):
+                dev.install_missing(self.logs, self.services, "test", steps)
+            run.assert_not_called()
+            snap.return_value = {"test": off}
+            run.return_value.returncode = 3
+            self.assertIn("실패 (3)", dev.install_missing(self.logs, self.services, "test", steps))
+            run.assert_called_once()
+            launcher.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "변경"):
+                dev.install_missing(self.logs, self.services, "test", steps)
+            run.assert_called_once()
+        self.assertEqual(dev.infra.workflow_install_plan(self.spec)[0].command[0], "chmod")
+
+    def test_install_only_missing_mcp_and_recheck(self):
+        from unittest.mock import patch
+        root = self.logs.parent
+        for name in ("scripts/workflow.sh", ".venv/bin/python"):
+            file = root / name
+            file.parent.mkdir(parents=True)
+            file.touch(mode=0o755)
+        self.spec["command"] = ["./scripts/workflow.sh", "gateway", "--watch"]
+
+        def install(command, **kwargs):
+            self.assertEqual(command, ("./scripts/workflow.sh", "setup", "--scope", "hermes-mcp"))
+            self.assertEqual(kwargs["cwd"], root)
+            mcp = root / ".local/hermes-mcp/bin/python"
+            mcp.parent.mkdir(parents=True)
+            mcp.touch(mode=0o755)
+            return dev.subprocess.CompletedProcess(command, 0)
+
+        with patch.dict(dev.os.environ, {}, clear=True), \
+             patch.object(dev, "snapshot", return_value={"test": (set(), set(), False)}), \
+             patch.object(dev.subprocess, "run", side_effect=install) as run:
+            steps = dev.infra.workflow_install_plan(self.spec)
+            self.assertIn("설치 완료", dev.install_missing(self.logs, self.services, "test", steps))
+            run.assert_called_once()
+            self.assertEqual(dev.infra.workflow_install_plan(self.spec), [])
+            self.assertIn("hermes-mcp", (self.logs / "test.service-setup.log").read_text())
+
+    def test_renderer_restores_only_absent_manifests(self):
+        import subprocess
+        root = self.logs.parent
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        field = root / "gui/ui/map/vendor/field-renderer/manifest.yaml"
+        battle = root / "gui/ui/battle/vendor/battle-renderer/manifest.yaml"
+        for path in (field, battle):
+            path.parent.mkdir(parents=True)
+            path.write_text("tracked")
+        subprocess.run(["git", "add", "gui"], cwd=root, check=True)
+        field.unlink()
+        battle.write_text("edited")
+        launcher = root / "scripts/workflow.sh"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\n[ \"$*\" = 'setup --scope renderer' ]\n")
+        launcher.chmod(0o755)
+        subprocess.run(["bash", Path(__file__).with_name("install_renderers.sh").resolve()],
+                       cwd=root, check=True, env=dict(dev.os.environ, SLIME_RENDERER_RELEASE_PATH="bundles"))
+        self.assertEqual(field.read_text(), "tracked")
+        self.assertEqual(battle.read_text(), "edited")
+
+    def test_gui_install_order_and_cancel(self):
+        from unittest.mock import Mock, patch
+        root = self.logs.parent
+        for file in ("scripts/workflow.sh", "frontend/package.json", ".venv/bin/python"):
+            path = root / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(mode=0o755)
+        self.spec["command"] = ["./scripts/workflow.sh", "gui", "--watch", "--frontend-repo=frontend"]
+        screen = Mock()
+        screen.getmaxyx.return_value = (32, 100)
+        screen.getch.side_effect = map(ord, "ufnq")
+        with patch.dict(dev.os.environ, {}, clear=True), \
+             patch.object(dev.infra.shutil, "which", return_value="/bin/tool"), \
+             patch.object(dev, "install_missing") as run:
+            steps = dev.infra.workflow_install_plan(self.spec)
+            self.assertEqual([s.label for s in steps],
+                             ["프론트엔드 의존성", "필드·전투 렌더러", "GUI 의존성", "GUI 번들"])
+            self.assertEqual(steps[0].cwd, root / "frontend")
+            dev.console(screen, self.services, self.logs)
+            run.assert_not_called()
+            self.assertTrue(any("설치? [y/N]" in c.args[2] for c in screen.addnstr.call_args_list))
 
     def test_setup_cancel(self):
         from unittest.mock import Mock, patch

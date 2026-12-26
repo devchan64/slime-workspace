@@ -615,6 +615,20 @@ def help_lines(name, spec, width):
     yield from wrap_rows(entries, width)
 
 
+# Compose 및 기존 dev.local.yaml의 서비스 키는 유지한다.
+DATABASE_LABELS = {
+    "game-db": "game-db-postgres",
+    "postgres": "content-db-postgres",
+    "redis": "content-db-redis",
+    "asset-db": "asset-db-postgres",
+}
+
+
+def service_label(key, width):
+    label = DATABASE_LABELS.get(key, key)
+    return label if len(label) <= width else key[:width]
+
+
 SERVICE_ROLES = {
     "game-db": "게임 저장 DB",
     "postgres": "콘텐츠 편집 DB",
@@ -657,6 +671,36 @@ def wrap_rows(entries, width):
             row += char
             used += cells
         yield row
+
+
+def install_missing(logs, services, name, expected):
+    spec = services[name]
+    if not expected or expected != infra.workflow_install_plan(spec):
+        raise ValueError("설치 항목이 변경됐습니다. Setup에서 다시 확인하세요.")
+    related = {key: item for key, item in services.items() if infra.workflow_mode(item)}
+    for step in expected:
+        if step.command == ("npm", "ci"):
+            related.update({k: v for k, v in services.items()
+                            if "container" not in v and v["cwd"] == step.cwd})
+    path = logs / f"{name}.service-setup.log"
+    with infra.open_log(path, spec, setup=True) as log:
+        for index, step in enumerate(expected, 1):
+            for key, state in snapshot(related).items():
+                if infra.active(state):
+                    raise ValueError(f"{key} 사용 중 · 종료 후 Setup을 실행하세요.")
+            entry = f"{time.ctime()} [{index}/{len(expected)}] {step.label} · {step.cwd} · {infra.display_command(step.command)}"
+            log.write(f"\n{entry}\n".encode())
+            log.flush()
+            result = subprocess.run(step.command, cwd=step.cwd, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            if result.returncode:
+                log.write(f"실패 ({result.returncode}) {step.label}\n".encode())
+                return f"실패 ({result.returncode}) {step.label} · .dev-tui/{path.name}"
+    remaining = list(infra.workflow_setup_issues(spec))
+    if remaining:
+        return f"설치 후 확인 필요 · {remaining[0].label} · u에서 확인"
+    return f"설치 완료 · .dev-tui/{path.name}"
 
 
 def run_setup(logs, name, spec, target):
@@ -739,6 +783,13 @@ def dependency_lines(name, services, states, health=None):
 
 
 def setup_lines(root, repositories, name, spec):
+    if infra.workflow_mode(spec):
+        steps = infra.workflow_install_plan(spec)
+        yield "f  누락 항목 설치" if steps else "자동 설치할 누락 항목 없음"
+        for step in steps:
+            yield f"   {step.label} · {step.cwd} · {infra.display_command(step.command)}"
+        if any(step.command == ("npm", "ci") for step in steps):
+            yield "   npm ci는 해당 폴더의 node_modules를 교체합니다."
     for issue in infra.workflow_setup_issues(spec):
         level = "필수 누락" if issue.required else "시작 전 참고"
         yield f"{level}  {issue.label} · {issue.remedy}"
@@ -1191,10 +1242,11 @@ def console(screen, services, logs, repositories=()):
                     if follow:
                         offset = max(0, len(lines) - size)
                 elif panel == "Setup":
-                    entries = chain(dependency_lines(name, services, checked, health),
-                                    setup_lines(logs.parent, repositories, name, spec))
+                    dependencies = dependency_lines(name, services, checked, health)
+                    setup = setup_lines(logs.parent, repositories, name, spec)
+                    entries = chain(setup, dependencies) if infra.workflow_mode(spec) else chain(dependencies, setup)
                     lines = list(wrap_rows(entries, width - 1))
-                    footer = (" a 인증  " if spec.get("auth_setup") else "") + " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
+                    footer = (" f 누락 설치  " if infra.workflow_mode(spec) else "") + (" a 인증  " if spec.get("auth_setup") else "") + " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
                 elif panel == "의존성":
                     lines = list(wrap_rows(dependency_lines(name, services, checked, health), width - 1))
                 elif panel == "로그":
@@ -1241,8 +1293,16 @@ def console(screen, services, logs, repositories=()):
                 elif key == ord("c") and cancel is not None:
                     cancel.set()
                     progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
-                elif panel == "Setup" and key in (ord("w"), ord("d"), ord("a")) and name not in checked:
+                elif panel == "Setup" and key in (ord("f"), ord("w"), ord("d"), ord("a")) and name not in checked:
                     message, panel, message_style = f"{name} 상태 조회 중", None, colors["warning"]
+                elif panel == "Setup" and key == ord("f") and infra.workflow_mode(spec):
+                    steps = infra.workflow_install_plan(spec)
+                    if steps:
+                        pending = "f", steps, None, ""
+                        message = "설치? [y/N] " + " → ".join(step.label for step in steps)
+                    else:
+                        message = "설치할 항목이 없습니다. u에서 수동 준비 항목을 확인하세요."
+                    panel = None
                 elif panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
                                           or (key == ord("a") and spec.get("auth_setup"))):
                     if key in (ord("d"), ord("a")):
@@ -1292,13 +1352,17 @@ def console(screen, services, logs, repositories=()):
                 title = " 조회 중 ·" + title
             line(0, title, curses.A_BOLD | colors["title"])
             wide = width >= 56
-            header = "    GROUP   SERVICE      PORT  MODE   TCP   OWN  HEALTH     PID"
-            if width < 74:
-                header = "   SERVICE      PORT  MODE   TCP   HEALTH" if width >= 46 else "   SERVICE      PORT  MODE   TCP"
+            name_width = 19 if width >= 50 else 11
+            prefix = "    GROUP   " if width >= 74 else "   "
+            header = prefix + f"{'SERVICE':{name_width}}  PORT  MODE   TCP"
+            if width >= 74:
+                header += "   OWN  HEALTH     PID"
+            elif width >= 46:
+                header += "   HEALTH"
             if width >= 80:
                 header = "STEP " + header
             if width >= 100:
-                header = header.ljust(82) + "REQUIRES"
+                header = header.ljust(90) + "REQUIRES"
             line(1, header.ljust(width - 1), curses.A_REVERSE | colors["title"])
             rows = max(1, height - 9)
             start = max(0, min(index - rows // 2, len(tree) - rows))
@@ -1321,10 +1385,11 @@ def console(screen, services, logs, repositories=()):
                                           health=health.get(key, "-"))
                         badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
                         tone = "warning" if key in health and health[key] != "READY" else status_tone(state, services[key])
+                    label = service_label(key, name_width)
                     if width >= 74:
-                        text = f" {mark}{arrow} {services[key]['group']:7} {key:11} {port or '-':>5}  {status}"
+                        text = f" {mark}{arrow} {services[key]['group']:7} {label:{name_width}} {port or '-':>5}  {status}"
                     else:
-                        text = f" {mark}{arrow}{key[:11]:11} {port or '-':>5}  {status[:11]}"
+                        text = f" {mark}{arrow}{label:{name_width}} {port or '-':>5}  {status[:11]}"
                         if width >= 46:
                             text += f"  {badge}"
                 if not child and key in marked:
@@ -1332,8 +1397,8 @@ def console(screen, services, logs, repositories=()):
                 if width >= 80:
                     text = ("     " if child else f" {stages[key]:2}  ") + text
                 if width >= 100 and not child:
-                    text += " " * max(1, 82 - sum(map(cell_width, text)))
-                    text += ",".join(services[key].get("requires", [])) or "-"
+                    text += " " * max(1, 90 - sum(map(cell_width, text)))
+                    text += ",".join(service_label(dep, 19) for dep in services[key].get("requires", [])) or "-"
                 style = colors[tone] if tone else 0
                 if i == index:
                     text += " " * max(0, width - 1 - sum(map(cell_width, text)))
@@ -1357,7 +1422,7 @@ def console(screen, services, logs, repositories=()):
             if "container" in spec:
                 identity = "" if name not in states else states[name].identity[:12]
                 summary = "조회 중" if name not in states else f"{states[name].phase}  {states[name].health}"
-                line(height - 7, f" {name}  {summary}", curses.A_BOLD | colors["title"])
+                line(height - 7, f" {service_label(name, 19)}  {summary}", curses.A_BOLD | colors["title"])
                 line(height - 6, f" Compose  {spec['project']} / {spec['container']}  {identity}")
                 users = infra.dependents(name, services)
                 line(height - 5, " 연결 서비스  " + (", ".join(users) or "-"))
@@ -1453,6 +1518,9 @@ def console(screen, services, logs, repositories=()):
                     if action == "w":
                         job = pool.submit(run_setup, logs, name, spec, action)
                         message = "Setup 실행 중"
+                    elif action == "f":
+                        job = pool.submit(install_missing, logs, services, name, expected)
+                        message = "누락 항목 설치 중"
                     elif isinstance(target, Process):
                         job = pool.submit(stop_child, name, spec, expected, target)
                         message = f"{name} PID {target.pid} 종료 중"

@@ -17,3 +17,4 @@
 !/examples/dev.game.yaml
 /.private/
 !/scripts/doctor.py
+!/scripts/install_renderers.sh

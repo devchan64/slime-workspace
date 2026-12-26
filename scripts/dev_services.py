@@ -254,6 +254,7 @@ class SetupIssue(NamedTuple):
     label: str
     remedy: str
     required: bool = True
+    install: str = ""
 
 
 def workflow_mode(spec):
@@ -261,6 +262,18 @@ def workflow_mode(spec):
     if (len(command) >= 2 and command[0] in ("./scripts/workflow.sh", "scripts/workflow.sh")
             and command[1] in ("gateway", "gui")):
         return command[1]
+
+
+def workflow_frontend(root, command):
+    frontend_path = os.environ.get("FRONTEND_REPOSITORY_PATH") or "../slime-frontend"
+    for index, arg in enumerate(command[2:], 2):
+        if arg == "--frontend-repo":
+            if index + 1 >= len(command):
+                return None
+            frontend_path = command[index + 1]
+        elif arg.startswith("--frontend-repo="):
+            frontend_path = arg.split("=", 1)[1]
+    return (root / frontend_path).resolve()
 
 
 def workflow_setup_issues(spec):
@@ -276,7 +289,7 @@ def workflow_setup_issues(spec):
         return
 
     if not os.access(launcher, os.X_OK):
-        yield SetupIssue("실행 권한", "워크플로우에서 chmod +x scripts/workflow.sh")
+        yield SetupIssue("실행 권한", "워크플로우에서 chmod +x scripts/workflow.sh", install="chmod")
         return
 
     def configured(key, default):
@@ -285,16 +298,16 @@ def workflow_setup_issues(spec):
     runtime = configured("VIRTUAL_ENVIRONMENT_PATH", ".venv")
     management = "./scripts/workflow.sh setup --scope management"
     if not (runtime / "bin/python").is_file() or not os.access(runtime / "bin/python", os.X_OK):
-        yield SetupIssue("관리 Python", management)
+        yield SetupIssue("관리 Python", management, install="management")
     if mode == "gateway":
         mcp = root / ".local/hermes-mcp/bin/python"
         if not mcp.is_file() or not os.access(mcp, os.X_OK):
-            yield SetupIssue("Agent Hub MCP", "./scripts/workflow.sh setup --scope hermes-mcp")
+            yield SetupIssue("Agent Hub MCP", "./scripts/workflow.sh setup --scope hermes-mcp", install="hermes-mcp")
         return
 
     ui = configured("MANAGEMENT_VIRTUAL_ENVIRONMENT_PATH", runtime)
     if ui != runtime and (not (ui / "bin/python").is_file() or not os.access(ui / "bin/python", os.X_OK)):
-        yield SetupIssue("관리 UI Python", "MANAGEMENT_VIRTUAL_ENVIRONMENT_PATH 확인")
+        yield SetupIssue("관리 UI Python", "MANAGEMENT_VIRTUAL_ENVIRONMENT_PATH 확인", install="management")
     if "--watch" in command:
         for tool in ("node", "npm"):
             if not shutil.which(tool):
@@ -305,25 +318,19 @@ def workflow_setup_issues(spec):
             ("전투", "battle/vendor/battle-renderer", ("battle-renderer.mjs",)),
         ):
             if not all((root / "gui/ui" / folder / file).is_file() for file in ("manifest.yaml", *files)):
-                yield SetupIssue(label + " 렌더러", "README의 렌더러 설치 절차 확인 · setup --scope renderer")
+                yield SetupIssue(label + " 렌더러", "README의 렌더러 설치 절차 확인 · setup --scope renderer", install="renderer")
         if not (root / "gui/node_modules/.bin/esbuild").is_file():
-            yield SetupIssue("GUI 의존성", "감시기가 npm ci 자동 실행", False)
+            yield SetupIssue("GUI 의존성", "감시기가 npm ci 자동 실행", False, install="gui")
         if not (root / "gui/dist/app.js").is_file():
-            yield SetupIssue("GUI 번들", "감시기가 npm run build 자동 실행", False)
+            yield SetupIssue("GUI 번들", "감시기가 npm run build 자동 실행", False, install="build")
 
     options = {arg.split("=", 1)[0] for arg in command[2:]}
     if options.intersection(("--root", "--walking")):
         return
-    frontend_path = os.environ.get("FRONTEND_REPOSITORY_PATH") or "../slime-frontend"
-    for index, arg in enumerate(command[2:], 2):
-        if arg == "--frontend-repo":
-            if index + 1 >= len(command):
-                yield SetupIssue("프론트엔드 경로", "--frontend-repo 뒤에 저장소 경로 지정")
-                return
-            frontend_path = command[index + 1]
-        elif arg.startswith("--frontend-repo="):
-            frontend_path = arg.split("=", 1)[1]
-    frontend = root / frontend_path
+    frontend = workflow_frontend(root, command)
+    if frontend is None:
+        yield SetupIssue("프론트엔드 경로", "--frontend-repo 뒤에 저장소 경로 지정")
+        return
     if not (frontend / "package.json").is_file():
         yield SetupIssue("프론트엔드 원본", "slime-frontend 설치 및 --frontend-repo 또는 FRONTEND_REPOSITORY_PATH 확인")
         return
@@ -332,16 +339,50 @@ def workflow_setup_issues(spec):
     # Only workflow can validate a cached bundle against the current source hash.
     first_build = not (root / ".tmp/ui-review/latest.json").is_file()
     if not (frontend / "node_modules/vite/package.json").is_file():
-        yield SetupIssue("검수 빌드 Vite", "프론트엔드에서 npm ci", first_build)
+        yield SetupIssue("검수 빌드 Vite", "프론트엔드에서 npm ci", first_build, install="frontend")
     for tool in ("logrotate", "flock"):
         if not shutil.which(tool):
-            yield SetupIssue("검수 빌드 " + tool, "설치 및 TUI 실행 셸의 PATH 확인", first_build)
+            yield SetupIssue("검수 빌드 " + tool, "sudo apt-get install logrotate util-linux · PATH 확인", first_build)
+
+
+class InstallStep(NamedTuple):
+    label: str
+    cwd: Path
+    command: tuple
+
+
+def workflow_install_plan(spec):
+    root = spec["cwd"]
+    issues = list(workflow_setup_issues(spec))
+    missing = {item.install for item in issues}
+    steps = []
+    if "chmod" in missing:
+        launcher = root / "scripts/workflow.sh"
+        if not launcher.is_symlink() and launcher.resolve().is_relative_to(root):
+            steps.append(InstallStep("실행 권한 복구", root, ("chmod", "u+x", "scripts/workflow.sh")))
+        return steps
+    for scope in ("management", "hermes-mcp"):
+        if scope in missing:
+            steps.append(InstallStep(scope, root, ("./scripts/workflow.sh", "setup", "--scope", scope)))
+    if any(item.label in ("node", "npm") for item in issues):
+        return steps
+    if "frontend" in missing:
+        frontend = workflow_frontend(root, spec["command"])
+        steps.append(InstallStep("프론트엔드 의존성", frontend, ("npm", "ci")))
+    if "renderer" in missing:
+        script = Path(__file__).with_name("install_renderers.sh").resolve()
+        steps.append(InstallStep("필드·전투 렌더러", root, ("bash", str(script))))
+    if "gui" in missing:
+        steps.append(InstallStep("GUI 의존성", root / "gui", ("npm", "ci")))
+    if "build" in missing:
+        steps.append(InstallStep("GUI 번들", root / "gui", ("npm", "run", "build")))
+    return steps
 
 
 def setup_hint(name, spec):
     issue = next((item for item in workflow_setup_issues(spec) if item.required), None)
     if issue:
-        return f"{name} Setup 필요 · {issue.label} · {issue.remedy}"
+        return f"{name} Setup 필요 · {issue.label} · " + ("u → f → y · " if issue.install else "") + issue.remedy
     return f"{name} Setup 필요 · u → d → y"
 
 

@@ -8,6 +8,11 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_setup_status_uses_exit_code_even_when_wording_changes(self):
+        self.assertEqual(dev.completed_job_message(dev.SetupResult(3, "중단")), ("error", "중단"))
+        self.assertEqual(dev.completed_job_message(dev.SetupResult(0, "실패 없음")), ("ok", "실패 없음"))
+        self.assertEqual(dev.completed_job_message("종료 확인"), ("ok", "종료 확인"))
+
     def test_database_domain_labels(self):
         self.assertEqual(dev.service_label("postgres", 19), "content-db-postgres")
         self.assertEqual(dev.service_label("redis", 19), "content-db-redis")
@@ -931,14 +936,17 @@ with socket.socket() as sock:
     def test_setup(self):
         self.spec["setup"] = [sys.executable, "-c", "print('service setup')"]
         result = dev.run_setup(self.logs, "test", self.spec, "d")
-        self.assertIn("완료", result)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("완료", result.message)
         self.assertIn("service setup", (self.logs / "test.service-setup.log").read_text())
         scripts = self.logs.parent / "scripts"
         scripts.mkdir()
         (scripts / "workspace.py").write_text(
             "import sys; assert sys.argv[1:] == ['setup']; sys.exit(3)"
         )
-        self.assertIn("실패 (3)", dev.run_setup(self.logs, "test", self.spec, "w"))
+        result = dev.run_setup(self.logs, "test", self.spec, "w")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("실패 (3)", result.message)
 
     def test_install_missing_protects_running_services_and_stale_plans(self):
         from unittest.mock import patch
@@ -957,7 +965,9 @@ with socket.socket() as sock:
             run.assert_not_called()
             snap.return_value = {"test": off}
             run.return_value.returncode = 3
-            self.assertIn("실패 (3)", dev.install_missing(self.logs, self.services, "test", steps))
+            result = dev.install_missing(self.logs, self.services, "test", steps)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("실패 (3)", result.message)
             run.assert_called_once()
             launcher.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "변경"):
@@ -986,7 +996,7 @@ with socket.socket() as sock:
              patch.object(dev, "snapshot", return_value={"test": (set(), set(), False)}), \
              patch.object(dev.subprocess, "run", side_effect=install) as run:
             steps = dev.infra.workflow_install_plan(self.spec)
-            self.assertIn("설치 완료", dev.install_missing(self.logs, self.services, "test", steps))
+            self.assertIn("설치 완료", dev.install_missing(self.logs, self.services, "test", steps).message)
             run.assert_called_once()
             self.assertEqual(dev.infra.workflow_install_plan(self.spec), [])
             self.assertIn("hermes-mcp", (self.logs / "test.service-setup.log").read_text())

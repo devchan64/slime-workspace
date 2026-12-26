@@ -673,7 +673,23 @@ def wrap_rows(entries, width):
         yield row
 
 
-def install_missing(logs, services, name, expected):
+JOB_ERROR_TONE = "error"
+JOB_SUCCESS_TONE = "ok"
+
+
+class SetupResult(NamedTuple):
+    returncode: int
+    message: str
+
+
+def completed_job_message(result: SetupResult | str) -> tuple[str, str]:
+    """설치는 종료 코드를 전달하고, 서비스 조작과 일괄 작업은 실패 시 예외를 던진다."""
+    if isinstance(result, SetupResult):
+        return (JOB_ERROR_TONE if result.returncode else JOB_SUCCESS_TONE), result.message
+    return JOB_SUCCESS_TONE, result
+
+
+def install_missing(logs, services, name, expected) -> SetupResult:
     spec = services[name]
     if not expected or expected != infra.workflow_install_plan(spec):
         raise ValueError("설치 항목이 변경됐습니다. Setup에서 다시 확인하세요.")
@@ -696,14 +712,14 @@ def install_missing(logs, services, name, expected):
                                     env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
             if result.returncode:
                 log.write(f"실패 ({result.returncode}) {step.label}\n".encode())
-                return f"실패 ({result.returncode}) {step.label} · .dev-tui/{path.name}"
+                return SetupResult(result.returncode, f"실패 ({result.returncode}) {step.label} · .dev-tui/{path.name}")
     remaining = list(infra.workflow_setup_issues(spec))
     if remaining:
-        return f"설치 후 확인 필요 · {remaining[0].label} · u에서 확인"
-    return f"설치 완료 · .dev-tui/{path.name}"
+        return SetupResult(0, f"설치 후 확인 필요 · {remaining[0].label} · u에서 확인")
+    return SetupResult(0, f"설치 완료 · .dev-tui/{path.name}")
 
 
-def run_setup(logs, name, spec, target):
+def run_setup(logs, name, spec, target) -> SetupResult:
     root = logs.parent
     if target == "w":
         command = [sys.executable, "-u", "scripts/workspace.py", "setup"]
@@ -721,7 +737,7 @@ def run_setup(logs, name, spec, target):
                                 stdout=log, stderr=subprocess.STDOUT,
                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     outcome = "완료" if result.returncode == 0 else f"실패 ({result.returncode})"
-    return f"{outcome}  .dev-tui/{filename}"
+    return SetupResult(result.returncode, f"{outcome}  .dev-tui/{filename}")
 
 
 def dependency_lines(name, services, states, health=None):
@@ -1159,8 +1175,8 @@ def console(screen, services, logs, repositories=()):
         while True:
             if job and job.done():
                 try:
-                    result = job.result()
-                    message_style = colors["error" if result.startswith("실패") else "ok"]
+                    tone, result = completed_job_message(job.result())
+                    message_style = colors[tone]
                     message = f"{job_label}  {result}"
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     message_style = colors["error"]

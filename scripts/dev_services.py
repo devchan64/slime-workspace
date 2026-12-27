@@ -332,11 +332,11 @@ def workflow_setup_issues(spec):
     root = spec["cwd"]
     launcher = root / "scripts/workflow.sh"
     if not launcher.is_file():
-        yield SetupIssue("워크플로우 실행기", "루트에서 ./slime.sh setup 및 저장소 확인")
+        yield SetupIssue("워크플로 실행기", "루트에서 ./slime.sh setup 및 저장소 확인")
         return
 
     if not os.access(launcher, os.X_OK):
-        yield SetupIssue("실행 권한", "워크플로우에서 chmod +x scripts/workflow.sh", install="chmod")
+        yield SetupIssue("실행 권한", "워크플로에서 chmod +x scripts/workflow.sh", install="chmod")
         return
 
     def configured(key, default):

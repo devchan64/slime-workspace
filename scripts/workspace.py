@@ -81,7 +81,11 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument("action", choices=[STATUS, SETUP, TUI_ACTION, DEV_STATUS, DEV_COMMANDS])
 parser.add_argument("--locked", action="store_true")
+REVIEW_API_OPTION = "--review-api"
+parser.add_argument(REVIEW_API_OPTION, action="store_true")
 args = parser.parse_args()
+if args.review_api and args.action != TUI_ACTION:
+    parser.error(f"{REVIEW_API_OPTION}는 tui에서만 사용할 수 있습니다.")
 if args.locked and args.action != SETUP:
     parser.error("--locked는 setup에서만 사용할 수 있습니다.")
 if args.action == DEV_COMMANDS:
@@ -131,7 +135,7 @@ if args.locked:
 
 if args.action in (TUI_ACTION, DEV_STATUS):
     from dev_tui import main
-    sys.exit(main(root, args.action == DEV_STATUS, config[REPOSITORIES]))
+    sys.exit(main(root, args.action == DEV_STATUS, config[REPOSITORIES], review_api_option=REVIEW_API_OPTION if args.review_api else None))
 
 
 def git(path, *args):

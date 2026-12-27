@@ -9,7 +9,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도�
 - [slime-server](https://github.com/devchan64/slime-server) — SQLite 샘플과 PostgreSQL 게임 서버
 - [slime-assets](https://github.com/devchan64/slime-assets) — 클라이언트와 게임 개발에 필요한 공개 원본
 - [slime-engine](https://github.com/devchan64/slime-engine) — 공용 게임 엔진 라이브러리
-- [slime-workflow](https://github.com/devchan64/slime-workflow) — 관리 GUI, 맵 편집기와 제작 도구
+- [slime-workflow](https://github.com/devchan64/slime-workflow) — 워크플로 GUI, 맵 편집기와 제작 도구
 
 ## 처음 오셨다면
 
@@ -19,7 +19,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도�
 |---|---|---|
 | 샘플 게임을 처음 플레이 | `./slime.sh doctor sample` | [SQLite 샘플](#공개-sqlite-샘플)에서 계정 생성 |
 | 자체 계정으로 게임 개발 | `./slime.sh doctor game` | [PostgreSQL 최소 설정](#postgresql-자체-계정용-최소-설정)과 서비스 4개 준비 |
-| 관리 GUI와 맵 편집기 실행 | [관리 도구 설치와 기동](#관리-도구-설치와-기동) | TUI에서 gui 일괄 시작으로 gateway와 gui 기동 |
+| 워크플로 GUI와 맵 편집기 실행 | [워크플로 설치와 기동](#워크플로-설치와-기동) | TUI에서 gui 일괄 시작으로 gateway와 gui 기동 |
 
 `doctor`는 선택한 경로에 필요한 도구와 파일을 읽고 Docker 연결을 확인합니다. 설치하거나 서비스를 시작하지 않습니다. `[필요]`가 있으면 안내된 절차를 마친 뒤 다시 실행하세요. 이 검사는 파일 존재 여부와 모드 등 사전 조건만 확인합니다. 기동 후에는 SQLite 샘플은 서버 폴더의 `docker compose ps`, TUI 서비스는 루트의 `./slime.sh dev-status`로 확인하세요.
 
@@ -40,7 +40,7 @@ SLIME 공개 클라이언트, 게임 서버, 에셋, 게임 엔진, 개발 도�
 
 1. 사용자 입력에서 출발해 실제 값을 쓰는 함수를 찾습니다. 요청이 실패했을 때 이미 저장된 값과 다시 실행할 수 있는 단계를 기록합니다.
 2. 값의 소유 저장소에서 정상 처리와 실패·재시도를 먼저 확인합니다. 예를 들어 이동 제한을 바꿀 때는 서버가 전달하는 맵 설정과 엔진의 이동 판정을 구분합니다.
-3. 소비자가 사용하는 API 응답, 발행본 또는 잠금 버전으로 연결을 확인합니다. 렌더러는 엔진 → 프론트엔드의 `packages/` → 관리 도구 순서로 따라갑니다. 생성물의 수정 위치는 원본 저장소에서 찾습니다.
+3. 소비자가 사용하는 API 응답, 발행본 또는 잠금 버전으로 연결을 확인합니다. 렌더러는 엔진 → 프론트엔드의 `packages/` → 워크플로 순서로 따라갑니다. 생성물의 수정 위치는 원본 저장소에서 찾습니다.
 
 ## 시작하기
 
@@ -92,7 +92,7 @@ python3 -c 'from yaml import CSafeLoader'
 (cd slime-frontend && npm run dev -- --mode community)
 ```
 
-## 관리 도구 설치와 기동
+## 워크플로 설치와 기동
 
 [공통 설치](#시작하기) 후 Linux에서 Bash, curl, tar, Python 3.14와 venv·pip, Node.js 22, npm을 준비하세요. Agent Hub의 Hermes MCP 설치에는 Python 3.14가 필요합니다. 신규 설치 시 공통 설치의 가상환경도 `python3.14 -m venv .venv`로 만드세요. 기본 설정에서는 8770~8773 포트가 비어 있어야 합니다. 파일 조회용 관리 화면에는 게임 서버, 에셋 DB, 별도 연결 파일이나 GPU가 필요 없습니다.
 
@@ -172,7 +172,7 @@ cd ..
 ./slime.sh
 ```
 
-`doctor` 결과에서 `management_python`, `management_ui_python`, `frontend_source`, `hermes_mcp`가 모두 `present`인지 확인하세요. 이미지 생성 패키지나 모델의 누락은 관리 화면 기동을 막지 않습니다. Docker에 연결하지 않은 환경에서 DB 행에 `DOCKER?`가 표시되어도 관리 도구만 실행할 수 있습니다.
+`doctor` 결과에서 `management_python`, `management_ui_python`, `frontend_source`, `hermes_mcp`가 모두 `present`인지 확인하세요. 이미지 생성 패키지나 모델의 누락은 관리 화면 기동을 막지 않습니다. Docker에 연결하지 않은 환경에서 DB 행에 `DOCKER?`가 표시되어도 워크플로만 실행할 수 있습니다.
 
 1. 목록에 `gateway`와 `gui`가 보이는지 확인하세요. 없다면 `slime-workflow/scripts/workflow.sh`가 있는지, `dev.local.yaml`이 기본 목록을 교체했는지 확인하세요. PostgreSQL 최소 설정은 게임 서비스 4개만 표시합니다.
 2. 공개 기본 목록에서 `c`로 선택을 해제하고 `gui` 행에서 `m → s`를 누르세요. `gateway → gui` 순서를 확인하고 `y`로 시작합니다. 개별 시작은 선택을 해제한 뒤 gateway에서 `s → y`를 누르고 준비된 뒤 gui에서 반복합니다.
@@ -180,9 +180,9 @@ cd ..
 
 기동 후에는 아래 [준비 상태 확인](#준비-상태-확인) 명령으로 관리 화면 응답을 확인하세요. 종료할 때는 Esc로 목록에 돌아와 `gui` 행에서 `g → x`를 누르고 `gui → gateway` 두 서비스만 표시되는지 확인한 뒤 `y`를 누르세요. `q`는 TUI만 닫습니다. 다음에는 새 셸에서 위 PATH와 두 명령을 확인하고 루트에서 `./slime.sh`를 열어 1~3번을 반복하세요.
 
-### 기존 로컬 설정에 관리 도구 추가 (선택)
+### 기존 로컬 설정에 워크플로 추가 (선택)
 
-`dev.local.yaml`이 없으면 워크플로우 실행기가 있는 경우 두 서비스가 자동 등록됩니다. 이 경우 아래 YAML을 만들 필요가 없습니다.
+`dev.local.yaml`이 없으면 워크플로 실행기가 있는 경우 두 서비스가 자동 등록됩니다. 이 경우 아래 YAML을 만들 필요가 없습니다.
 
 파일이 있으면 기본 목록 전체를 대체합니다. 기존 `services:` 아래에 빠진 항목만 병합하세요. 아래 예시만 저장하면 게임과 에셋 서비스가 목록에서 사라집니다. 이미 등록한 서비스의 `requires`와 `after`는 유지하고 GUI의 `requires`에 `gateway`를 포함하세요. `after`는 함께 선택한 서비스의 순서만 지정합니다.
 

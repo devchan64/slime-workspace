@@ -8,7 +8,7 @@
 |---|---|
 | slime-server | 공통 실행 코드와 공개 게임 배포본의 소유 저장소. SQLite 샘플과 PostgreSQL 운영 경로를 분리한다. |
 | slime-backend | 비공개 아카이브 준비 대상. 기존 이력과 미커밋 작업을 보존한다. |
-| slime-workflow | 맵 편집기와 스냅샷 등 개발·관리 도구 |
+| slime-workflow | 맵 편집기와 스냅샷 등 개발·검수용 워크플로 |
 | slime-assets | 등록된 에셋 원본과 소유 레포를 명시한 레지스트리 |
 | slime-frontend | 클라이언트와 공개 미리보기용 샘플 |
 | slime-engine | 게임과 개발 도구가 공유하는 공개 게임 엔진 라이브러리 |
@@ -17,7 +17,7 @@
 | slime-lore | 세계관·가람편 장면 원고·이야기와 검수 기록의 비공개 원본. |
 | slime-system-docs | 비공개 시스템 명세·SYS 등록부·수식 원장 원본. system/과 ssot/에서 관리한다. |
 
-신규 세계관·서사 문서는 `slime-lore`, 게임 규칙·시스템 명세는 `slime-system-docs`에서 작성한다. 기존 자료는 문서별 이관이 완료될 때까지 기존 위치 한 곳에서만 수정한다. 공개 게임의 배포 입력과 발행 도구는 slime-server에서 관리한다. 편집 DB 쓰기와 종료 발행은 독립 콘텐츠 편집 서비스(`.private/content-studio/`)에서 담당한다. 관리 도구의 `SLIME_SERVER_REFERENCE_ROOT`는 읽기 전용 참조본이다.
+신규 세계관·서사 문서는 `slime-lore`, 게임 규칙·시스템 명세는 `slime-system-docs`에서 작성한다. 기존 자료는 문서별 이관이 완료될 때까지 기존 위치 한 곳에서만 수정한다. 공개 게임의 배포 입력과 발행 도구는 slime-server에서 관리한다. 편집 DB 쓰기와 종료 발행은 독립 콘텐츠 편집 서비스(`.private/content-studio/`)에서 담당한다. 워크플로의 `SLIME_SERVER_REFERENCE_ROOT`는 읽기 전용 참조본이다.
 
 공개판의 완료 기준은 공개 저장소만 받은 사용자가 공개 샘플 월드로 서버와 worker를 기동하고, 공개 클라이언트에서 로그인·월드 진입·플레이·결과 저장까지 수행하는 것이다. 공개 서버가 기본 인증과 권한 검사를 제공한다. 공식 운영판은 검증한 공개 코어에 비공개 보호 계층과 공식 데이터를 결합한다.
 

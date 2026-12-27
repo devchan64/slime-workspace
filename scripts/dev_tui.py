@@ -88,7 +88,7 @@ def configure_workflow_ports(services):
         if not mode:
             continue
         if mode in managed:
-            raise ServiceConfigError(f"워크플로우 {mode} 중복 등록")
+            raise ServiceConfigError(f"워크플로 {mode} 중복 등록")
         managed[mode] = spec
         variable = "MANAGEMENT_GATEWAY_PORT" if mode == infra.WORKFLOW_GATEWAY else "REVIEW_SERVER_PORT"
         port = management_port(os.getenv(variable) or spec["port"], variable + " 또는 " + name + ".port")
@@ -126,6 +126,18 @@ def configure_workflow_ports(services):
             raise ServiceConfigError("gui --gateway-url 또는 SLIME_MANAGEMENT_GATEWAY_URL과 gateway 포트가 일치해야 합니다.")
         if not urls and port != 8771:
             gui["command"] = [*gui["command"], "--gateway-url", url]
+
+
+LOCAL_API_LAUNCHER = ("bash", "../slime-security/local_cognito/run.sh", "api")
+
+
+def configure_review_api(services, review_api_option):
+    """검수용 TUI에서 시작할 로컬 인증 API에만 감시 중단 옵션을 전달한다."""
+    for spec in services.values():
+        if tuple(spec.get("command", ())) == LOCAL_API_LAUNCHER:
+            spec["command"] = [*LOCAL_API_LAUNCHER, review_api_option]
+            return
+    raise ServiceConfigError("검수 모드는 로컬 인증 API 실행기가 필요합니다.")
 
 
 def load(root):
@@ -675,7 +687,7 @@ SERVICE_ROLES = {
     "assets": "에셋 편집·발행",
     "content": "콘텐츠 편집·발행",
     infra.WORKFLOW_GATEWAY: "관리 명령 게이트웨이",
-    infra.WORKFLOW_GUI: "관리 화면·맵 편집기",
+    infra.WORKFLOW_GUI: "워크플로 화면·맵 편집기",
     "frontend": "게임 클라이언트",
 }
 
@@ -1820,9 +1832,11 @@ def console(screen, services, logs, repositories=()):
                     message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
 
 
-def main(root, status, repositories):
+def main(root, status, repositories, *, review_api_option=None):
     try:
         services = load(root)
+        if review_api_option:
+            configure_review_api(services, review_api_option)
         if status:
             print("GROUP   SERVICE      PORT  MODE   TCP   OWN  PID (* 수신) / HEALTH")
             states, targets, health = inspect_services(services)

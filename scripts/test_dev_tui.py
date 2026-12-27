@@ -1579,3 +1579,13 @@ class BatchTest(unittest.TestCase):
                 self.assertTrue(any("전체해제" in row for row in rows))
                 self.assertEqual(sum("일괄 계획  /" in row for row in rows), 2)
                 self.assertTrue(any("one 시작?" in row for row in rows))
+
+class ReviewApiModeTest(unittest.TestCase):
+    def test_review_option_only_changes_local_api_launch(self):
+        services = {"api": {"command": ["bash", "../slime-security/local_cognito/run.sh", "api"]},
+                    "worker": {"command": ["bash", "scripts/dev_game.sh", "worker"]}}
+        dev.configure_review_api(services, "--review-api")
+        self.assertEqual(services["api"]["command"][-1], "--review-api")
+        self.assertEqual(services["worker"]["command"][-1], "worker")
+        with self.assertRaises(dev.ServiceConfigError):
+            dev.configure_review_api({"worker": services["worker"]}, "--review-api")

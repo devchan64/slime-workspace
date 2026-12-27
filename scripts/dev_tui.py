@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from enum import Enum, auto
 from itertools import chain
 from threading import Event, Thread
 from typing import NamedTuple
@@ -1085,6 +1086,41 @@ def navigation_index(key, index, count, rows):
     return None
 
 
+class ConsolePanel(Enum):
+    BATCH_PLAN = auto()
+    BATCH_PROGRESS = auto()
+    SETUP = auto()
+    DEPENDENCIES = auto()
+    LOG = auto()
+    HELP = auto()
+
+
+PANEL_TITLES = {
+    ConsolePanel.BATCH_PLAN: "일괄 계획",
+    ConsolePanel.BATCH_PROGRESS: "일괄 진행",
+    ConsolePanel.SETUP: "Setup",
+    ConsolePanel.DEPENDENCIES: "의존성",
+    ConsolePanel.LOG: "로그",
+    ConsolePanel.HELP: "도움말",
+}
+BATCH_PANELS = {ConsolePanel.BATCH_PLAN, ConsolePanel.BATCH_PROGRESS}
+PANEL_SHORTCUTS = {
+    "u": ConsolePanel.SETUP,
+    "l": ConsolePanel.LOG,
+    "i": ConsolePanel.DEPENDENCIES,
+    "?": ConsolePanel.HELP,
+    "h": ConsolePanel.HELP,
+}
+
+
+def requested_console_panel(key: str, *, job_running: bool, service_checked: bool) -> ConsolePanel | None:
+    """상태 조회 중이거나 작업 진행 중이면 설정 진입만 제한한다."""
+    panel = PANEL_SHORTCUTS.get(key)
+    if panel is ConsolePanel.SETUP and (job_running or not service_checked):
+        return None
+    return panel
+
+
 def console(screen, services, logs, repositories=()):
     colors = palette()
     message_style = 0
@@ -1114,7 +1150,7 @@ def console(screen, services, logs, repositories=()):
         nonlocal panel, offset, plan, preview, batch_request, progress
         progress = []
         batch_request = tuple(keys), stop
-        panel, offset = "일괄 계획", 0
+        panel, offset = ConsolePanel.BATCH_PLAN, 0
         try:
             current = checked if inspection is not None else snapshot(services)
             plan = batch_plan(services, current, batch_request[0], stop=stop)
@@ -1159,14 +1195,14 @@ def console(screen, services, logs, repositories=()):
                 if job and (job.done() or time.monotonic() >= progress_deadline):
                     return -1
                 key = read_key(screen)
-                if key != -1 or (panel == "로그" and time.monotonic() >= log_refresh):
+                if key != -1 or (panel is ConsolePanel.LOG and time.monotonic() >= log_refresh):
                     return key
             return -1
         if job:
             screen.timeout(200)
         else:
             deadline = refresh
-            if panel == "로그" and log_refresh > time.monotonic():
+            if panel is ConsolePanel.LOG and log_refresh > time.monotonic():
                 deadline = min(deadline, log_refresh)
             screen.timeout(max(1, int((deadline - time.monotonic()) * 1000) + 1))
         return read_key(screen)
@@ -1249,23 +1285,23 @@ def console(screen, services, logs, repositories=()):
             if panel:
                 size = height - 3
                 footer = " Esc/q 닫기  ↑↓ 이동  PgUp/PgDn 페이지"
-                if panel == "일괄 계획":
+                if panel is ConsolePanel.BATCH_PLAN:
                     lines = list(wrap_rows(preview, width - 1))
                     footer = " y 실행  Esc 취소  ↑↓ 이동" if plan else " t 다시 검사  Esc 닫기"
-                elif panel == "일괄 진행":
+                elif panel is ConsolePanel.BATCH_PROGRESS:
                     lines = list(wrap_rows(progress, width - 1))
                     footer = " c 중단 요청  Esc 목록" if job else " t 다시 계획  Esc 목록"
                     if follow:
                         offset = max(0, len(lines) - size)
-                elif panel == "Setup":
+                elif panel is ConsolePanel.SETUP:
                     dependencies = dependency_lines(name, services, checked, health)
                     setup = setup_lines(logs.parent, repositories, name, spec)
                     entries = chain(setup, dependencies) if infra.workflow_mode(spec) else chain(dependencies, setup)
                     lines = list(wrap_rows(entries, width - 1))
                     footer = (" f 누락 설치  " if infra.workflow_mode(spec) else "") + (" a 인증  " if spec.get("auth_setup") else "") + " w 저장소  " + ("d 서비스  " if spec.get("setup") else "") + "Esc 닫기  ↑↓"
-                elif panel == "의존성":
+                elif panel is ConsolePanel.DEPENDENCIES:
                     lines = list(wrap_rows(dependency_lines(name, services, checked, health), width - 1))
-                elif panel == "로그":
+                elif panel is ConsolePanel.LOG:
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
                     if time.monotonic() >= log_refresh or log_width != width:
                         log_label, rows, archives = log_view(logs / filename, spec, tab, history)
@@ -1280,22 +1316,22 @@ def console(screen, services, logs, repositories=()):
                     lines = list(help_lines(name, spec, width - 1))
                 limit = max(0, len(lines) - size)
                 offset = min(offset, limit)
-                label = log_label if panel == "로그" else name
-                if panel.startswith("일괄"):
+                label = log_label if panel is ConsolePanel.LOG else name
+                if panel in BATCH_PANELS:
                     label = "종료" if batch_request[1] else "시작"
-                line(0, f" {panel}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
+                line(0, f" {PANEL_TITLES[panel]}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
                 for y, row in enumerate(lines[offset:offset + size], 2):
                     style = 0
-                    if panel.startswith("일괄") and ("실패" in row or "차단" in row or "초과" in row):
+                    if panel in BATCH_PANELS and ("실패" in row or "차단" in row or "초과" in row):
                         style = colors["error"] | curses.A_BOLD
-                    elif panel == "로그" and re.search(r"\b(error|failed|fatal|exception)\b|실패|오류", row, re.I):
+                    elif panel is ConsolePanel.LOG and re.search(r"\b(error|failed|fatal|exception)\b|실패|오류", row, re.I):
                         style = colors["error"] | curses.A_BOLD
-                    elif panel == "로그" and re.search(r"\b(warn|warning)\b|경고", row, re.I):
+                    elif panel is ConsolePanel.LOG and re.search(r"\b(warn|warning)\b|경고", row, re.I):
                         style = colors["warning"]
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = wait_for_input()
-                if panel == "일괄 계획" and key == ord("y") and plan and not job:
+                if panel is ConsolePanel.BATCH_PLAN and key == ord("y") and plan and not job:
                     cancel = Event()
                     progress = []
                     job_label = "일괄 종료" if batch_request[1] else "일괄 시작"
@@ -1303,15 +1339,15 @@ def console(screen, services, logs, repositories=()):
                     job_names = tuple(item.name for item in plan if item.change)
                     job = pool.submit(run_batch, services, logs, plan, stop=batch_request[1],
                                       report=progress.append, cancel=cancel)
-                    panel, follow, offset = "일괄 진행", True, 0
-                elif panel.startswith("일괄") and key == ord("t") and not job:
+                    panel, follow, offset = ConsolePanel.BATCH_PROGRESS, True, 0
+                elif panel in BATCH_PANELS and key == ord("t") and not job:
                     open_plan(*batch_request)
                 elif key == ord("c") and cancel is not None:
                     cancel.set()
                     progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
-                elif panel == "Setup" and key in (ord("f"), ord("w"), ord("d"), ord("a")) and name not in checked:
+                elif panel is ConsolePanel.SETUP and key in (ord("f"), ord("w"), ord("d"), ord("a")) and name not in checked:
                     message, panel, message_style = f"{name} 상태 조회 중", None, colors["warning"]
-                elif panel == "Setup" and key == ord("f") and infra.workflow_mode(spec):
+                elif panel is ConsolePanel.SETUP and key == ord("f") and infra.workflow_mode(spec):
                     steps = infra.workflow_install_plan(spec)
                     if steps:
                         pending = "f", steps, None, ""
@@ -1319,7 +1355,7 @@ def console(screen, services, logs, repositories=()):
                     else:
                         message = "설치할 항목이 없습니다. u에서 수동 준비 항목을 확인하세요."
                     panel = None
-                elif panel == "Setup" and (key == ord("w") or (key == ord("d") and spec.get("setup"))
+                elif panel is ConsolePanel.SETUP and (key == ord("w") or (key == ord("d") and spec.get("setup"))
                                           or (key == ord("a") and spec.get("auth_setup"))):
                     if key in (ord("d"), ord("a")):
                         reason, _ = infra.dependency_notice(name, chr(key), services, checked, health)
@@ -1332,11 +1368,11 @@ def console(screen, services, logs, repositories=()):
                     panel = None
                 elif key in (27, ord("q"), ord("?"), ord("h")):
                     panel = None
-                elif panel == "로그" and key == 9:
+                elif panel is ConsolePanel.LOG and key == 9:
                     history = 0
                     tab = (tab + 1) % 3
                     follow, log_refresh = True, 0
-                elif panel == "로그" and key == ord("p"):
+                elif panel is ConsolePanel.LOG and key == ord("p"):
                     history = (history + 1) % (archives + 1)
                     follow, log_refresh = True, 0
                 elif key in (curses.KEY_DOWN, ord("j"), curses.KEY_NPAGE, curses.KEY_END):
@@ -1549,7 +1585,7 @@ def console(screen, services, logs, repositories=()):
                 progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
                 continue
             if char == "b" and progress:
-                panel, follow, offset = "일괄 진행", True, 0
+                panel, follow, offset = ConsolePanel.BATCH_PROGRESS, True, 0
                 continue
             if not job and char in ("a", "c"):
                 marked = set(names) if char == "a" and len(marked) < len(names) else set()
@@ -1569,8 +1605,9 @@ def console(screen, services, logs, repositories=()):
                 elif char == "g":
                     marked = {k for k in names if services[k]["group"] == spec["group"]}
                 continue
-            if char in ("?", "h", "l", "i") or (char == "u" and not job and name in checked):
-                panel = {"u": "Setup", "l": "로그", "i": "의존성"}.get(char, "도움말")
+            requested_panel = requested_console_panel(char, job_running=bool(job), service_checked=name in checked)
+            if requested_panel is not None:
+                panel = requested_panel
                 offset = tab = history = log_refresh = 0
                 follow = True
                 continue

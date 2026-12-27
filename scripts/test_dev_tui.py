@@ -8,6 +8,16 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_panel_access_depends_on_service_state_not_title(self):
+        self.assertEqual(set(dev.PANEL_TITLES), set(dev.ConsolePanel))
+        for running, checked in ((True, True), (False, False), (True, False), (False, True)):
+            with self.subTest(running=running, checked=checked):
+                options = dict(job_running=running, service_checked=checked)
+                expected = dev.ConsolePanel.SETUP if checked and not running else None
+                self.assertIs(dev.requested_console_panel("u", **options), expected)
+                self.assertIs(dev.requested_console_panel("l", **options), dev.ConsolePanel.LOG)
+                self.assertIsNone(dev.requested_console_panel("q", **options))
+
     def test_setup_status_uses_exit_code_even_when_wording_changes(self):
         self.assertEqual(dev.completed_job_message(dev.SetupResult(3, "중단")), ("error", "중단"))
         self.assertEqual(dev.completed_job_message(dev.SetupResult(0, "실패 없음")), ("ok", "실패 없음"))

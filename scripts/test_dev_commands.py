@@ -481,6 +481,28 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(self.install().returncode, 1)
         self.assertEqual(work.read_text(), "local edit")
 
+    def test_unlocked_install_requires_branch_before_clone(self):
+        (self.root / "workspace.local.yaml").unlink()
+        config = self.root / "workspace.yaml"
+        config.write_text("repositories:\n  slime-server: devchan64/slime-server\n")
+        result = subprocess.run(
+            [sys.executable, "source/workspace.py", "setup"], cwd=self.root, env=self.env,
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("branch", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.checkout.exists())
+        self.assertEqual(self.install().returncode, 0)
+
+    def test_lock_parse_error_does_not_echo_yaml(self):
+        self.lock.write_text("commits: [PRIVATE_VALUE")
+        result = self.install()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("workspace.lock.yaml", result.stderr)
+        self.assertNotIn("PRIVATE_VALUE", result.stderr)
+        self.assertFalse(self.checkout.exists())
+
     def test_reject_invalid_or_unavailable_pin(self):
         self.write_lock("main")
         self.assertEqual(self.install().returncode, 2)

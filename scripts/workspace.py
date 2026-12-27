@@ -59,7 +59,10 @@ def load_workspace(root: Path, *, locked: bool) -> dict:
 
 def read_locked_commits(path, repositories):
     """잘못된 잠금 파일은 첫 복제 전에 거절한다."""
-    payload = yaml.safe_load(path.read_text())
+    try:
+        payload = yaml.safe_load(path.read_text())
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError("파일 접근 권한과 YAML 형식을 확인하세요.") from None
     if not isinstance(payload, dict) or payload.get(LOCK_STATUS) != VERIFIED:
         raise ValueError("통합 검증 상태를 확인하세요.")
     commits = payload.get(LOCK_COMMITS)
@@ -120,8 +123,9 @@ locked_commits = {}
 if args.locked:
     try:
         locked_commits = read_locked_commits(root / LOCK_FILE, config[REPOSITORIES])
-    except (OSError, ValueError, yaml.YAMLError) as error:
+    except ValueError as error:
         parser.error(f"{LOCK_FILE} 오류 — {error}")
+
 if args.action in ("tui", "dev-status"):
     from dev_tui import main
     sys.exit(main(root, args.action == "dev-status", config[REPOSITORIES]))
@@ -159,7 +163,10 @@ def ensure_repository_checkout(name: str, repo: str, expected: str | None) -> Pa
     if expected:
         clone_locked(path, url, expected)
     else:
-        git(root, "clone", "--branch", config[BRANCH], url, name)
+        branch = config.get(BRANCH)
+        if not isinstance(branch, str) or not branch.strip():
+            parser.error(f"{WORKSPACE_FILE}의 {BRANCH} 값을 확인하세요.")
+        git(root, "clone", "--branch", branch, url, name)
     return path
 
 

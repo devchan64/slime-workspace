@@ -26,6 +26,8 @@ else:
     import dev_services as infra
 
 
+COMMAND_FIELD = "command"
+FLAGS_FIELD = "flags"
 STATUS_REFRESH_SECONDS = 30
 SETUP_KEY = "u"
 SERVICE_SETUP_KEY = "d"
@@ -66,15 +68,15 @@ def configure_workflow_ports(services):
         if mode in managed:
             raise ServiceConfigError(f"워크플로우 {mode} 중복 등록")
         managed[mode] = spec
-        variable = "MANAGEMENT_GATEWAY_PORT" if mode == "gateway" else "REVIEW_SERVER_PORT"
+        variable = "MANAGEMENT_GATEWAY_PORT" if mode == infra.WORKFLOW_GATEWAY else "REVIEW_SERVER_PORT"
         port = management_port(os.getenv(variable) or spec["port"], variable + " 또는 " + name + ".port")
-        if mode == "gui" and (port != 8770 or spec["port"] != 8770):
+        if mode == infra.WORKFLOW_GUI and (port != 8770 or spec["port"] != 8770):
             raise ServiceConfigError("gui.port와 REVIEW_SERVER_PORT는 8770만 허용합니다.")
         args = list(option_values(spec["command"], "--port"))
         if len(args) > 1 or (args and args[0] != str(port)):
             raise ServiceConfigError(f"{name}.command --port와 {variable}, {name}.port 설정을 확인하세요.")
         spec["port"] = port
-        if mode == "gateway" and port != 8771:
+        if mode == infra.WORKFLOW_GATEWAY and port != 8771:
             if not args:
                 spec["command"] = [*spec["command"], "--port", str(port)]
             spec["tag"] += f":{port}"
@@ -82,7 +84,7 @@ def configure_workflow_ports(services):
     for mode, spec in managed.items():
         if any(other is not spec and other["port"] == spec["port"] for other in services.values()):
             raise ServiceConfigError(f"{mode} 포트가 다른 서비스와 중복됩니다.")
-    if "gateway" not in managed:
+    if infra.WORKFLOW_GATEWAY not in managed:
         return
     used = {spec["port"] for spec in services.values()}
     for agent, default in (("CODEX", 8772), ("ANTIGRAVITY", 8773)):
@@ -92,9 +94,9 @@ def configure_workflow_ports(services):
             raise ServiceConfigError(f"{variable} 포트가 중복됩니다.")
         used.add(port)
 
-    if "gui" in managed:
-        gui = managed["gui"]
-        port = managed["gateway"]["port"]
+    if infra.WORKFLOW_GUI in managed:
+        gui = managed[infra.WORKFLOW_GUI]
+        port = managed[infra.WORKFLOW_GATEWAY]["port"]
         url = f"http://127.0.0.1:{port}"
         urls = list(option_values(gui["command"], "--gateway-url"))
         target = urls[0] if urls else os.getenv("SLIME_MANAGEMENT_GATEWAY_URL", url)
@@ -123,7 +125,7 @@ def load(root):
         profile = spec.get("profile")
         if profile is not None and not isinstance(profile, str):
             raise ServiceConfigError(f"{name}.profile 문자열이 필요합니다.")
-        if profile == "assets":
+        if profile == infra.ASSET_PROFILE:
             services[name] = spec = {**asset_profile(), **spec}
         elif profile in infra.PROFILES:
             services[name] = spec = {**infra.PROFILES[profile], **spec}
@@ -135,12 +137,12 @@ def load(root):
         if "container" in spec:
             spec.update(group="INFRA", command=spec.get("create") or infra.compose(spec, "start"),
                         watch=spec["container"])
-        spec.setdefault("group", {"frontend":"CLIENT","gateway":"TOOL","gui":"TOOL"}.get(name,"SERVER"))
-        for key in ("command", "flags", "restart", "setup", "auth_setup", "create"):
-            if key not in spec and key != "command":
+        spec.setdefault("group", {"frontend":"CLIENT",infra.WORKFLOW_GATEWAY:"TOOL",infra.WORKFLOW_GUI:"TOOL"}.get(name,"SERVER"))
+        for key in (COMMAND_FIELD, FLAGS_FIELD, "restart", "setup", "auth_setup", "create"):
+            if key not in spec and key != COMMAND_FIELD:
                 continue
             values = spec.get(key)
-            if (not isinstance(values, list) or (not values and key != "flags")
+            if (not isinstance(values, list) or (not values and key != FLAGS_FIELD)
                     or not all(isinstance(v, str) and v and "\0" not in v for v in values)):
                 raise ServiceConfigError(f"{name}.{key} 명령 배열 오류")
         for field in ("setup_record", "auth_record"):
@@ -152,7 +154,7 @@ def load(root):
         if type(spec.get("publish_on_stop", False)) is not bool:
             raise ServiceConfigError(f"{name}.publish_on_stop 설정 오류")
         port = spec.get("port")
-        valid_port = (profile == "game-worker" and port is None) or (type(port) is int and 0 < port < 65536)
+        valid_port = (profile == infra.GAME_WORKER_PROFILE and port is None) or (type(port) is int and 0 < port < 65536)
         if not valid_port:
             raise ServiceConfigError(f"{name}.port 설정을 확인하세요.")
         infra.configure_probe(name, spec)
@@ -170,9 +172,9 @@ def matches(spec, argv):
     # Match the interpreter's script, including node_modules/.bin/vite.
     script = spec["watch"]
     # Keep the previous API controllable until the first switch to the local adapter.
-    if spec.get("profile") == "game-api" and spec.get("auth_setup") and "app.postgres_game_api:create_game_api" in argv[:6]:
+    if spec.get("profile") == infra.GAME_API_PROFILE and spec.get("auth_setup") and "app.postgres_game_api:create_game_api" in argv[:6]:
         script = "app.postgres_game_api:create_game_api"
-    if infra.workflow_mode(spec) == "gateway":
+    if infra.workflow_mode(spec) == infra.WORKFLOW_GATEWAY:
         # The launcher prepends environment options before forwarded arguments.
         ports = list(option_values(argv, "--port"))
         if (ports[-1] if ports else "8771") != str(spec["port"]):
@@ -255,7 +257,7 @@ def wait_ready(name, spec, *, cancel=None):
             raise ValueError(f"{name} 준비 실패 · {detail}")
         if result.ready:
             # A portless worker must survive at least two consecutive polls.
-            if spec["healthcheck"] != "process" or previous == state[0]:
+            if spec["healthcheck"] != infra.PROCESS_PROBE or previous == state[0]:
                 if time.monotonic() <= deadline:
                     return detail
                 break
@@ -279,7 +281,7 @@ def inspect_host(name, spec, processes_result, listeners_result):
     state = watch, owners, opened
     check = spec["healthcheck"]
     detail = None
-    if opened and (check.startswith("/") or check in ("game-login", "adapter-login")):
+    if opened and (check.startswith("/") or check in (infra.GAME_LOGIN_PROBE, infra.ADAPTER_LOGIN_PROBE)):
         detail = infra.probe(spec, state).detail
     listener = listeners_result.result().get(port) if opened else None
     return state, listener, detail
@@ -311,7 +313,7 @@ def inspect_services(services, report=None):
             name = pending[future]
             state, listener, detail = future.result()
             if not infra.active(state) and infra.needs_setup(services[name]):
-                detail = "SETUP"
+                detail = infra.HEALTH_SETUP
             states[name] = state
             if listener:
                 targets[services[name]["port"]] = listener
@@ -334,7 +336,7 @@ def listeners(ports):
     sockets = {port: set() for port in ports}
     if not sockets:
         return {}
-    for table in ("tcp", "tcp6"):
+    for table in (infra.TCP_PROBE, "tcp6"):
         try:
             lines = Path("/proc/net", table).read_text().splitlines()[1:]
         except FileNotFoundError:
@@ -387,7 +389,7 @@ def terminate_pid(spec, pid, unchanged):
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         poll = select.poll()
         poll.register(fd, select.POLLIN)
-        if not poll.poll(60000 if spec.get("profile") == "assets" else 15000):
+        if not poll.poll(60000 if spec.get("profile") == infra.ASSET_PROFILE else 15000):
             raise ValueError("프로세스 종료 대기 초과. 강제 종료하지 않았습니다.")
     finally:
         os.close(fd)
@@ -438,13 +440,13 @@ def service_processes(name, spec, state, listener):
         if bound:
             if pid not in state[0] and parent not in state[0] and pid not in state[1]:
                 role = "외부 서버"
-            elif spec["watch"] == "vite":
+            elif spec["watch"] == infra.VITE_WATCH:
                 role = "개발 서버"
-            elif name == "gui":
+            elif name == infra.WORKFLOW_GUI:
                 role = "GUI 서버"
-            elif spec.get("profile") == "assets":
+            elif spec.get("profile") == infra.ASSET_PROFILE:
                 role = "에셋 API"
-            elif name in ("api", "content", "gateway"):
+            elif name in ("api", "content", infra.WORKFLOW_GATEWAY):
                 role = "API 서버"
             else:
                 role = "수신 서버"
@@ -480,7 +482,7 @@ def tree_rows(groups, folded):
 def stop_child(name, spec, expected, child):
     if not child.start or child.pid in (1, os.getpid()):
         raise ValueError("프로세스를 확인할 수 없습니다.")
-    if spec.get("profile") == "assets" and child.pid not in expected[0]:
+    if spec.get("profile") == infra.ASSET_PROFILE and child.pid not in expected[0]:
         raise ValueError("에셋 API의 종료 발행을 위해 상위 서비스를 선택하세요.")
 
     def unchanged():
@@ -505,9 +507,9 @@ def describe(state, spec=None, listener=None, *, summary=False, health="-"):
         return f"{mode:6} {'OPEN' if state.opened else '----'}  DOC  {state.health}"
     watch, owners, opened = state
     mode = "DEV" if watch else "WAIT" if owners else "OTHER" if opened else "OFF"
-    if watch and spec and spec.get("profile") == "game-worker":
+    if watch and spec and spec.get("profile") == infra.GAME_WORKER_PROFILE:
         mode = "WORK"
-    if watch and spec and spec.get("profile") == "assets":
+    if watch and spec and spec.get("profile") == infra.ASSET_PROFILE:
         mode = "API"
     ids = display_pids(state, listener)
     pids = ", ".join(f"{pid}*" if listener and pid == listener.pid else str(pid) for pid in ids)
@@ -541,7 +543,7 @@ def perform(name, spec, action, expected, logs, target=None):
             if len(owners) != 1:
                 raise ValueError("TUI가 시작한 서비스만 종료 가능")
             pid = next(iter(owners))
-            if spec.get("profile") == "assets" or spec.get("publish_on_stop"):
+            if spec.get("profile") == infra.ASSET_PROFILE or spec.get("publish_on_stop"):
                 # 백엔드 감시기가 별도 세션의 자식들을 정리할 때 로그 파이프를 유지한다.
                 # asset.sh forwards TERM on exit. Signal only its API to avoid
                 # interrupting publication with a second termination signal.
@@ -618,7 +620,7 @@ def help_lines(name, spec, width):
     ]
     if spec.get("restart"):
         entries.append("  사용자 지정 재시작은 소유 여부와 관계없이 실행됩니다.")
-    if spec.get("profile") == "assets":
+    if spec.get("profile") == infra.ASSET_PROFILE:
         entries[0:0] = ["API  에셋 API 감지 · DB 변경 및 전달 상태 감시",
                         "파일 전달에는 게이트웨이가 필요합니다.",
                         "종료 발행을 최대 60초 기다립니다. DB는 계속 실행됩니다.", ""]
@@ -649,8 +651,8 @@ SERVICE_ROLES = {
     "api": "게임 API",
     "assets": "에셋 편집·발행",
     "content": "콘텐츠 편집·발행",
-    "gateway": "관리 명령 게이트웨이",
-    "gui": "관리 화면·맵 편집기",
+    infra.WORKFLOW_GATEWAY: "관리 명령 게이트웨이",
+    infra.WORKFLOW_GUI: "관리 화면·맵 편집기",
     "frontend": "게임 클라이언트",
 }
 
@@ -735,7 +737,7 @@ def run_setup(logs, name, spec, target) -> SetupResult:
         command = [sys.executable, "-u", "scripts/workspace.py", "setup"]
         cwd, filename = root, "workspace.setup.log"
     else:
-        if spec.get("profile") == "assets" and any(snapshot({name: spec})[name]):
+        if spec.get("profile") == infra.ASSET_PROFILE and any(snapshot({name: spec})[name]):
             raise ValueError("에셋 API와 실행기를 먼저 종료하세요.")
         command = spec["auth_setup" if target == "a" else "setup"]
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
@@ -767,21 +769,26 @@ def dependency_lines(name, services, states, health=None):
     if "container" in spec and name in states:
         yield infra.next_step(name, services, states)
     check = spec["healthcheck"]
-    if check == "game-login":
+    if check == infra.GAME_LOGIN_PROBE:
         yield "인증  개발 서버 자체 계정 · MODE! 표시 시 frontend 재시작 필요"
         yield "AUTH 오류 시 api 및 프록시 경로를 확인하세요."
-    if check == "adapter-login":
+    if check == infra.ADAPTER_LOGIN_PROBE:
         yield "별도 인증 서비스 · MODE!는 frontend 실행 모드 불일치"
     if spec.get("auth_ready"):
         yield "AUTH MODE · api 종료 후 u → a → y로 인증만 준비"
         yield "AUTH ERR · 인증 서비스 상태, 공개 키 일치 여부와 DB 설정 확인"
-    condition = {"adapter-login": "Vite 모드 + 인증 API", "game-login": "game-dev + 로그인 POST 경로", "docker": "RUNNING + TCP + HEALTHY", "tcp": "감시 프로세스 + TCP",
-                 "process": "동일 worker PID 2회 확인"}.get(check, f"감시 프로세스 + HTTP 200 {check}")
+    condition = {
+        infra.ADAPTER_LOGIN_PROBE: "Vite 모드 + 인증 API",
+        infra.GAME_LOGIN_PROBE: "game-dev + 로그인 POST 경로",
+        infra.DOCKER_PROBE: "RUNNING + TCP + HEALTHY",
+        infra.TCP_PROBE: "감시 프로세스 + TCP",
+        infra.PROCESS_PROBE: "동일 worker PID 2회 확인",
+    }.get(check, f"감시 프로세스 + HTTP 200 {check}")
     yield f"준비 검사  {condition} · 최대 {spec['timeout']}초"
     if users:
         yield "연결 서비스  " + " · ".join(
             f"{k} {status(k)}" for k in users)
-    game = ("game-db", "game-api", "game-worker")
+    game = ("game-db", infra.GAME_API_PROFILE, infra.GAME_WORKER_PROFILE)
     if spec.get("profile") in game:
         peers = {v.get("profile"): k for k, v in services.items()
                  if v.get("profile") in game}
@@ -829,7 +836,7 @@ def setup_lines(root, repositories, name, spec):
     yield ""
     yield f"d  {name} 개발 환경 준비"
     yield "   " + (infra.display_command(spec["setup"]) if spec.get("setup") else "setup 명령 미등록")
-    if spec.get("profile") == "assets":
+    if spec.get("profile") == infra.ASSET_PROFILE:
         yield "   최초 설치는 slime-assets에서 ./scripts/asset.sh dev install"
     yield "   의존성 또는 DB가 변경될 수 있습니다. 관련 서비스를 종료하세요."
 
@@ -883,7 +890,7 @@ def unavailable(action, state, spec, target=None):
     return ""
 
 
-TONES = {"title": curses.COLOR_CYAN, "ok": curses.COLOR_GREEN,
+TONES = {"title": curses.COLOR_CYAN, JOB_SUCCESS_TONE: curses.COLOR_GREEN,
          "warning": curses.COLOR_YELLOW, "error": curses.COLOR_RED}
 
 
@@ -914,10 +921,10 @@ def status_tone(state, spec=None):
             return None
         if state.phase == infra.CONTAINER_ERROR or state.health == infra.CONTAINER_UNHEALTHY:
             return "error"
-        return "ok" if state.opened and state.health == infra.CONTAINER_HEALTHY else "warning"
+        return JOB_SUCCESS_TONE if state.opened and state.health == infra.CONTAINER_HEALTHY else "warning"
     watch, owners, opened = state
-    if watch and (opened or (spec and spec.get("profile") == "game-worker")):
-        return "ok"
+    if watch and (opened or (spec and spec.get("profile") == infra.GAME_WORKER_PROFILE)):
+        return JOB_SUCCESS_TONE
     if watch or owners or opened:
         return "warning"
     return None
@@ -928,7 +935,7 @@ def status_text(state, spec, listener=None):
     tone = status_tone(state, spec)
     if not tone or not sys.stdout.isatty() or not colors_enabled():
         return value
-    code = 32 if tone == "ok" else 33
+    code = 32 if tone == JOB_SUCCESS_TONE else 33
     return f"\033[{code}m{value}\033[0m"
 
 
@@ -1012,7 +1019,7 @@ def batch_lines(plan, services, stop):
     for item in plan:
         spec = services[item.name]
         action = ("종료" if stop else "시작") if item.change else ("이미 정지" if stop else "유지·준비 확인")
-        if item.change and spec.get("profile") == "assets":
+        if item.change and spec.get("profile") == infra.ASSET_PROFILE:
             action += " · 종료 발행" if stop else " · 원장 동기화"
         summary = f"{item.step:2}  {item.name:12} {action}"
         labels = infra.dependency_labels(spec, selected=selected)
@@ -1410,15 +1417,15 @@ def console(screen, services, logs, repositories=()):
                 continue
 
             watchdogs = [k for k in names if "container" not in services[k]
-                         and services[k].get("profile") != "auth-provider"]
+                         and services[k].get("profile") != infra.AUTH_PROVIDER_PROFILE]
             containers = [k for k in names if "container" in services[k]]
-            providers = [k for k in names if services[k].get("profile") == "auth-provider"]
+            providers = [k for k in names if services[k].get("profile") == infra.AUTH_PROVIDER_PROFILE]
             if loading:
                 count = healthy = "?"
             else:
                 count = sum(bool(states[key][0]) for key in watchdogs)
                 healthy = sum(infra.container_ready(states[k]) for k in containers)
-                healthy += sum(health.get(k) == "READY" for k in providers)
+                healthy += sum(health.get(k) == infra.HEALTH_READY for k in providers)
             title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
             if marked:
                 title = f" 선택 {len(marked)}  " + title
@@ -1450,7 +1457,7 @@ def console(screen, services, logs, repositories=()):
                 members = groups[key]
                 if child:
                     text = f" {mark} " + process_line(child, members, port, wide)
-                    tone = "ok" if child.listener else None
+                    tone = JOB_SUCCESS_TONE if child.listener else None
                 else:
                     arrow = ("▶" if key in folded else "▼") if len(members) > 1 else " "
                     if key not in states:
@@ -1462,7 +1469,7 @@ def console(screen, services, logs, repositories=()):
                         status = describe(state, services[key], targets.get(port), summary=True,
                                           health=health.get(key, "-"))
                         badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
-                        tone = "warning" if key in health and health[key] != "READY" else status_tone(state, services[key])
+                        tone = "warning" if key in health and health[key] != infra.HEALTH_READY else status_tone(state, services[key])
                     label = service_label(key, name_width)
                     if width >= 74:
                         text = f" {mark}{arrow} {services[key]['group']:7} {label:{name_width}} {port or '-':>5}  {status}"
@@ -1483,7 +1490,7 @@ def console(screen, services, logs, repositories=()):
                     style = colors["title"] | curses.A_REVERSE | curses.A_BOLD
                 y = 2 + i - start
                 # 정상 행은 상태 열만 강조해 서비스명과 경고가 눈에 띄게 한다.
-                highlight_status = not child and i != index and tone == "ok"
+                highlight_status = not child and i != index and tone == JOB_SUCCESS_TONE
                 line(y, text, 0 if highlight_status else style)
                 if highlight_status:
                     status_column = header.index("MODE")
@@ -1552,7 +1559,7 @@ def console(screen, services, logs, repositories=()):
                     prompt = f" {pending[3]} · y 실행"
                 elif selected and isinstance(pending[2], Process):
                     prompt = " y 종료 · 그 외 취소"
-                    if spec.get("profile") == "assets":
+                    if spec.get("profile") == infra.ASSET_PROFILE:
                         prompt += " · 종료 발행 대기"
                     elif selected.listener:
                         prompt += " · 자동 재시작 가능"
@@ -1675,13 +1682,13 @@ def console(screen, services, logs, repositories=()):
                     continue
                 pending = char, states[name], listener, warning
                 message = f"{name} {actions[char]}? [y/N]"
-                if spec.get("profile") == "assets":
+                if spec.get("profile") == infra.ASSET_PROFILE:
                     note = {"x": "종료 발행", "s": "원장 동기화", "r": "발행 후 동기화"}
                     message = f"{name} {actions[char]} · {note[char]}? [y/N]"
                 if warning:
                     message = f"{name} {actions[char]}? {warning} [y/N]"
                 if char == "x" and "container" not in spec and not states[name][1] and listener:
-                    verb = "종료 발행" if spec.get("profile") == "assets" else "종료"
+                    verb = "종료 발행" if spec.get("profile") == infra.ASSET_PROFILE else "종료"
                     message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
             elif char == " " and inspection is None:
                 refresh = 0

@@ -13,16 +13,31 @@ import time
 from typing import NamedTuple
 
 
+ASSET_PROFILE = "assets"
+GAME_API_PROFILE = "game-api"
+GAME_WORKER_PROFILE = "game-worker"
+AUTH_PROVIDER_PROFILE = "auth-provider"
+WORKFLOW_GATEWAY = "gateway"
+WORKFLOW_GUI = "gui"
+VITE_WATCH = "vite"
+PROCESS_PROBE = "process"
+TCP_PROBE = "tcp"
+ADAPTER_LOGIN_PROBE = "adapter-login"
+GAME_LOGIN_PROBE = "game-login"
+DOCKER_PROBE = "docker"
+HEALTH_READY = "READY"
+HEALTH_SETUP = "SETUP"
+
 GAME = ["bash", "scripts/dev_game.sh"]
 PROFILES = {
     "game-db": dict(cwd="slime-server", port=15433, project="slime-game-dev", container="game-db",
                     compose="compose.dev-db.yaml", create=GAME + ["db"]),
     "asset-db": dict(cwd="slime-assets", port=25432, project="slime-assets-local", container="asset-db",
                      compose="docker-compose.database.yml"),
-    "game-api": dict(cwd="slime-server", port=18080, command=GAME + ["api"], setup=GAME + ["setup"],
+    GAME_API_PROFILE: dict(cwd="slime-server", port=18080, command=GAME + ["api"], setup=GAME + ["setup"],
                      watch="app.postgres_game_api:create_game_api", flags=["-m","uvicorn"],
                      requires=["game-db"], group="SERVER"),
-    "game-worker": dict(cwd="slime-server", port=None, command=GAME + ["worker"], setup=GAME + ["setup"],
+    GAME_WORKER_PROFILE: dict(cwd="slime-server", port=None, command=GAME + ["worker"], setup=GAME + ["setup"],
                         watch="app.postgres_worker", flags=["-m"], requires=["game-db"], group="SERVER"),
 }
 
@@ -30,14 +45,14 @@ PROFILES = {
 def defaults(root):
     services = {}
     if (root / "slime-server/compose.dev-db.yaml").is_file():
-        services.update({"game-db": {"profile":"game-db"}, "worker":{"profile":"game-worker"},
-                         "api":{"profile":"game-api", "after":["worker"]}})
+        services.update({"game-db": {"profile":"game-db"}, "worker":{"profile":GAME_WORKER_PROFILE},
+                         "api":{"profile":GAME_API_PROFILE, "after":["worker"]}})
     if (root / "slime-assets/scripts/asset.sh").is_file():
-        services.update({"asset-db":{"profile":"asset-db"}, "assets":{"profile":"assets", "requires":["asset-db"]}})
+        services.update({"asset-db":{"profile":"asset-db"}, "assets":{"profile":ASSET_PROFILE, "requires":["asset-db"]}})
     if (root / "slime-workflow/scripts/workflow.sh").is_file():
         for name, watch, port, health in (
-            ("gateway", "gateway/server.py", 8771, "/management/health"),
-            ("gui", "gui/serve.py", 8770, "/management/gui-health"),
+            (WORKFLOW_GATEWAY, "gateway/server.py", 8771, "/management/health"),
+            (WORKFLOW_GUI, "gui/serve.py", 8770, "/management/gui-health"),
         ):
             services[name] = dict(
                 cwd="slime-workflow", port=port, watch=watch, flags=["--watch"],
@@ -45,9 +60,9 @@ def defaults(root):
                 command=["./scripts/workflow.sh", name, "--watch"], healthcheck=health,
             )
         # First startup also builds the frontend review bundle under the watcher.
-        services["gui"].update(requires=["gateway"], timeout=600)
+        services[WORKFLOW_GUI].update(requires=[WORKFLOW_GATEWAY], timeout=600)
     services["frontend"] = dict(cwd="slime-frontend", command=["npm", "run", "dev", "--", "--mode", "community"],
-                                setup=["npm", "ci"], watch="vite", port=8080)
+                                setup=["npm", "ci"], watch=VITE_WATCH, port=8080)
     if "api" in services:
         services["frontend"]["after"] = ["api"]
     return services
@@ -285,7 +300,7 @@ class SetupIssue(NamedTuple):
 def workflow_mode(spec):
     command = spec.get("command", [])
     if (len(command) >= 2 and command[0] in ("./scripts/workflow.sh", "scripts/workflow.sh")
-            and command[1] in ("gateway", "gui")):
+            and command[1] in (WORKFLOW_GATEWAY, WORKFLOW_GUI)):
         return command[1]
 
 
@@ -324,7 +339,7 @@ def workflow_setup_issues(spec):
     management = "./scripts/workflow.sh setup --scope management"
     if not (runtime / "bin/python").is_file() or not os.access(runtime / "bin/python", os.X_OK):
         yield SetupIssue("관리 Python", management, install="management")
-    if mode == "gateway":
+    if mode == WORKFLOW_GATEWAY:
         mcp = root / ".local/hermes-mcp/bin/python"
         if not mcp.is_file() or not os.access(mcp, os.X_OK):
             yield SetupIssue("Agent Hub MCP", "./scripts/workflow.sh setup --scope hermes-mcp", install="hermes-mcp")
@@ -432,7 +447,7 @@ def needs_setup(spec, *, game_only=False):
         return True
     if any(not (root / path).is_file() for path in spec.get("setup_files", [])):
         return True
-    if spec.get("profile") in ("game-api", "game-worker"):
+    if spec.get("profile") in (GAME_API_PROFILE, GAME_WORKER_PROFILE):
         folder = root / ".local/dev-game"
         record = folder / "ready"
         if not game_only and spec.get("auth_record"):
@@ -466,23 +481,23 @@ def configure_probe(name, spec):
         if not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9_-][a-zA-Z0-9._/-]*", path):
             raise ValueError(f"{name}.auth_ready 경로 오류")
     if "container" in spec:
-        default = "docker"
+        default = DOCKER_PROBE
     elif spec["port"] is None:
-        default = "process"
-    elif spec.get("profile") == "game-api":
+        default = PROCESS_PROBE
+    elif spec.get("profile") == GAME_API_PROFILE:
         default = "/readyz"
-    elif spec["watch"] == "vite" and spec.get("auth_ready"):
+    elif spec["watch"] == VITE_WATCH and spec.get("auth_ready"):
         command = spec["command"]
         if "--mode" not in command[:-1]:
             raise ValueError(f"{name}.command에 --mode가 필요합니다.")
         spec["login_mode"] = command[command.index("--mode") + 1]
-        default = "adapter-login"
-    elif spec["watch"] == "vite" and "game-dev" in spec["command"]:
-        default = "game-login"
+        default = ADAPTER_LOGIN_PROBE
+    elif spec["watch"] == VITE_WATCH and "game-dev" in spec["command"]:
+        default = GAME_LOGIN_PROBE
     else:
-        default = "tcp"
+        default = TCP_PROBE
     check = spec.setdefault("healthcheck", default)
-    if check != default and not (default == "tcp" and isinstance(check, str)
+    if check != default and not (default == TCP_PROBE and isinstance(check, str)
                                  and re.fullmatch(r"/[a-zA-Z0-9._/-]*", check)
                                  and not check.startswith("//")):
         raise ValueError(f"{name}.healthcheck 설정 오류 (기본값 {default})")
@@ -514,7 +529,7 @@ def game_login_probe(watch, port, timeout, *, mode="game-dev", auth_ready=None):
         return Probe(False, "MODE!")
     if auth_ready:
         status = readiness(port, auth_ready, timeout=timeout)
-        return Probe(status == "READY", status)
+        return Probe(status == HEALTH_READY, status)
     # GET on this POST-only route never sends credentials or issues a session.
     conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -522,7 +537,7 @@ def game_login_probe(watch, port, timeout, *, mode="game-dev", auth_ready=None):
         with conn.getresponse() as response:
             methods = response.getheader("Allow", "").upper().split(",")
             if response.status == 405 and "POST" in (method.strip() for method in methods):
-                return Probe(True, "READY")
+                return Probe(True, HEALTH_READY)
             return Probe(False, f"AUTH {response.status}")
     except (OSError, HTTPException):
         return Probe(False, "AUTH DOWN")
@@ -537,21 +552,21 @@ def probe(spec, state, *, http_timeout=.35):
     if not watch:
         return Probe(False, "포트만 열림" if opened else "실행기 대기" if owners else "OFF")
     check = spec["healthcheck"]
-    if check == "process":
+    if check == PROCESS_PROBE:
         return Probe(True, "WORK")
     if not opened:
         return Probe(False, "TCP 닫힘")
-    if check in ("game-login", "adapter-login"):
+    if check in (GAME_LOGIN_PROBE, ADAPTER_LOGIN_PROBE):
         return game_login_probe(watch, spec["port"], http_timeout,
                                 mode=spec.get("login_mode", "game-dev"), auth_ready=spec.get("auth_ready"))
-    if check == "tcp":
+    if check == TCP_PROBE:
         return Probe(True, "OPEN")
     status = readiness(spec["port"], check, timeout=http_timeout)
-    if status == "READY" and spec.get("auth_ready"):
+    if status == HEALTH_READY and spec.get("auth_ready"):
         status = readiness(spec["port"], spec["auth_ready"], timeout=http_timeout)
-        if status != "READY":
+        if status != HEALTH_READY:
             return Probe(False, "AUTH MODE" if status == "HTTP 404" else "AUTH ERR")
-    return Probe(status == "READY", status)
+    return Probe(status == HEALTH_READY, status)
 
 
 def container_ready(state):
@@ -594,7 +609,7 @@ def next_step(name, services, states):
 def action_services(name, action, services):
     """확인 화면과 실행 직전 재검사에서 같은 범위의 상태를 요구한다."""
     spec = services[name]
-    game = ("game-api", "game-worker")
+    game = (GAME_API_PROFILE, GAME_WORKER_PROFILE)
     required = {name}
     if action in ("s", "r") or (action in ("d", "a") and spec.get("profile") in game):
         required.update(spec.get("requires", []))
@@ -615,17 +630,17 @@ def dependency_notice(name, action, services, states, health=None):
         return "상태 조회 중 · " + ", ".join(missing), ""
     if action == "a":
         spec = services[name]
-        if not spec.get("auth_setup") or spec.get("profile") != "game-api":
+        if not spec.get("auth_setup") or spec.get("profile") != GAME_API_PROFILE:
             return "인증 Setup 미등록", ""
         if active(states[name]):
             return "인증 Setup 전에 api를 종료하세요.", ""
         if needs_setup(spec, game_only=True):
             return "게임 환경 전체 Setup 필요 · u → d → y", ""
-    if action in ("s", "r") or (action in ("d", "a") and services[name].get("profile") in ("game-api", "game-worker")):
+    if action in ("s", "r") or (action in ("d", "a") and services[name].get("profile") in (GAME_API_PROFILE, GAME_WORKER_PROFILE)):
         for dep in services[name].get("requires", []):
             # Reuse the last screen snapshot. Confirmed actions always recheck live.
-            if health is not None and dep in health and health[dep] != "SETUP":
-                result = Probe(health[dep] == "READY", health[dep])
+            if health is not None and dep in health and health[dep] != HEALTH_SETUP:
+                result = Probe(health[dep] == HEALTH_READY, health[dep])
             else:
                 result = probe(services[dep], states[dep])
             if not result.ready:
@@ -634,14 +649,14 @@ def dependency_notice(name, action, services, states, health=None):
                 return "먼저 " + next_step(dep, services, states), ""
     if action in ("s", "r") and needs_setup(services[name]):
         return setup_hint(name, services[name]), ""
-    if action == "d" and services[name].get("profile") == "auth-provider" and active(states[name]):
+    if action == "d" and services[name].get("profile") == AUTH_PROVIDER_PROFILE and active(states[name]):
         return "인증 서비스 종료 후 Setup을 실행하세요.", ""
-    if action == "d" and services[name].get("profile") in ("game-api","game-worker"):
-        if any(active(states[k]) for k,s in services.items() if s.get("profile") in ("game-api","game-worker")):
+    if action == "d" and services[name].get("profile") in (GAME_API_PROFILE,GAME_WORKER_PROFILE):
+        if any(active(states[k]) for k,s in services.items() if s.get("profile") in (GAME_API_PROFILE,GAME_WORKER_PROFILE)):
             return "Setup 전에 api와 worker를 종료하세요.", ""
     if action in ("x", "r"):
         users = [key for key in dependents(name, services) if active(states[key])]
-        if any(services[k].get("profile") == "assets" or services[k].get("publish_on_stop")
+        if any(services[k].get("profile") == ASSET_PROFILE or services[k].get("publish_on_stop")
                for k in users):
             return "종료 발행을 먼저 완료하세요 · " + ", ".join(users), ""
         if users:
@@ -654,7 +669,7 @@ def readiness(port, path="/readyz", *, timeout=.35):
     try:
         conn.request("GET", path)
         with conn.getresponse() as response:
-            return "READY" if response.status == 200 else f"HTTP {response.status}"
+            return HEALTH_READY if response.status == 200 else f"HTTP {response.status}"
     except (OSError, HTTPException):
         return "NO REPLY"
     finally:

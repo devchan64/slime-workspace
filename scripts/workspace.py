@@ -18,6 +18,9 @@ LOCK_FILE = "workspace.lock.yaml"
 VERIFIED = "verified"
 COMMIT_ID = re.compile("[0-9a-f]{40}")
 SETUP = "setup"
+DEV_COMMANDS = "dev-commands"
+DEV_STATUS = "dev-status"
+TUI_ACTION = "tui"
 STATUS = "status"
 BRANCH = "branch"
 REPOSITORY_NAME = re.compile(r"slime-[a-z0-9-]+")
@@ -76,14 +79,14 @@ def read_locked_commits(path, repositories):
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(allow_abbrev=False)
-parser.add_argument("action", choices=[STATUS, SETUP, "tui", "dev-status", "dev-commands"])
+parser.add_argument("action", choices=[STATUS, SETUP, TUI_ACTION, DEV_STATUS, DEV_COMMANDS])
 parser.add_argument("--locked", action="store_true")
 args = parser.parse_args()
 if args.locked and args.action != SETUP:
     parser.error("--locked는 setup에서만 사용할 수 있습니다.")
-if args.action == "dev-commands":
+if args.action == DEV_COMMANDS:
     from dev_tui import ServiceConfigError, load
-    from dev_services import batch_steps, dependency_labels, display_command
+    from dev_services import ASSET_PROFILE, batch_steps, dependency_labels, display_command
 
     try:
         services = load(root)
@@ -105,7 +108,7 @@ if args.action == "dev-commands":
             print(f"\n[{name}] {spec['cwd'].relative_to(root)}")
             if spec.get("container") and not spec.get("create"):
                 print("  기존 컨테이너용입니다. 최초 생성은 해당 저장소의 DB 준비 절차를 따르세요.")
-            if spec.get("profile") == "assets":
+            if spec.get("profile") == ASSET_PROFILE:
                 print("  최초 설치  ./scripts/asset.sh dev install")
             for label in dependency_labels(spec):
                 print(" ", label)
@@ -126,9 +129,9 @@ if args.locked:
     except ValueError as error:
         parser.error(f"{LOCK_FILE} 오류 — {error}")
 
-if args.action in ("tui", "dev-status"):
+if args.action in (TUI_ACTION, DEV_STATUS):
     from dev_tui import main
-    sys.exit(main(root, args.action == "dev-status", config[REPOSITORIES]))
+    sys.exit(main(root, args.action == DEV_STATUS, config[REPOSITORIES]))
 
 
 def git(path, *args):

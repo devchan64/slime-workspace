@@ -28,6 +28,13 @@ DOCKER_PROBE = "docker"
 HEALTH_READY = "READY"
 HEALTH_SETUP = "SETUP"
 
+START_SERVICE = "s"
+STOP_SERVICE = "x"
+RESTART_SERVICE = "r"
+SETUP_AUTH = "a"
+SETUP_SERVICE = "d"
+GAME_PROFILES = (GAME_API_PROFILE, GAME_WORKER_PROFILE)
+
 GAME = ["bash", "scripts/dev_game.sh"]
 PROFILES = {
     "game-db": dict(cwd="slime-server", port=15433, project="slime-game-dev", container="game-db",
@@ -228,7 +235,7 @@ def container_state(spec, rows, opened):
 def blocked(action, state, spec):
     if state.phase in AMBIGUOUS_CONTAINER_PHASES:
         return f"{state.phase} · Compose 대상과 포트를 확인하세요."
-    if action == "s":
+    if action == START_SERVICE:
         if state.opened or state.phase not in STOPPED_CONTAINER_PHASES:
             return "이미 실행 중이거나 포트를 사용 중입니다."
         if state.phase == CONTAINER_ABSENT and not spec.get("create"):
@@ -273,13 +280,13 @@ def operate(name, spec, action, expected, logs, current):
     reason = blocked(action, state, spec)
     if reason:
         raise ValueError(reason)
-    verb = {"s":"start", "x":"stop", "r":"restart"}[action]
+    verb = {START_SERVICE:"start", STOP_SERVICE:"stop", RESTART_SERVICE:"restart"}[action]
     command = spec["create"] if state.phase == CONTAINER_ABSENT else compose(spec, verb)
     with open_log(logs / (name + ".log"), spec) as log:
         subprocess.run(command, cwd=spec["cwd"], stdout=log, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=120, check=True)
     after = current()
-    if after.phase != (CONTAINER_EXITED if action == "x" else CONTAINER_RUNNING):
+    if after.phase != (CONTAINER_EXITED if action == STOP_SERVICE else CONTAINER_RUNNING):
         raise ValueError(f"작업 후 {after.phase} · 로그를 확인하세요.")
     return f"{after.phase} · {after.health}"
 
@@ -447,7 +454,7 @@ def needs_setup(spec, *, game_only=False):
         return True
     if any(not (root / path).is_file() for path in spec.get("setup_files", [])):
         return True
-    if spec.get("profile") in (GAME_API_PROFILE, GAME_WORKER_PROFILE):
+    if spec.get("profile") in GAME_PROFILES:
         folder = root / ".local/dev-game"
         record = folder / "ready"
         if not game_only and spec.get("auth_record"):
@@ -597,7 +604,7 @@ def next_step(name, services, states):
             owners = [k for k in dependents(name, services) if services[k].get("setup")]
             owner = owners[0] if owners else "연결 서비스"
             return f"{owner} Setup (u → d → y) · {name} 생성"
-        if not blocked("s", state, spec):
+        if not blocked(START_SERVICE, state, spec):
             return f"{name} s → y → HEALTHY"
         return f"{name} {dependency_status(state)} · " + (
             "HEALTHY 대기" if state.health == CONTAINER_STARTING else "상태 확인")
@@ -606,29 +613,34 @@ def next_step(name, services, states):
     return f"{name} 실행 중" if active(state) else f"{name} s → y"
 
 
+def requires_service_dependencies(action, spec):
+    if action in (START_SERVICE, RESTART_SERVICE):
+        return True
+    return action in (SETUP_SERVICE, SETUP_AUTH) and spec.get("profile") in GAME_PROFILES
+
+
 def action_services(name, action, services):
     """확인 화면과 실행 직전 재검사에서 같은 범위의 상태를 요구한다."""
     spec = services[name]
-    game = (GAME_API_PROFILE, GAME_WORKER_PROFILE)
     required = {name}
-    if action in ("s", "r") or (action in ("d", "a") and spec.get("profile") in game):
+    if requires_service_dependencies(action, spec):
         required.update(spec.get("requires", []))
-    if action in ("x", "r"):
+    if action in (STOP_SERVICE, RESTART_SERVICE):
         required.update(dependents(name, services))
-    if action == "d" and spec.get("profile") in game:
-        required.update(k for k, item in services.items() if item.get("profile") in game)
+    if action == SETUP_SERVICE and spec.get("profile") in GAME_PROFILES:
+        required.update(k for k, item in services.items() if item.get("profile") in GAME_PROFILES)
     return {k: item for k, item in services.items() if k in required}
 
 
 def dependency_notice(name, action, services, states, health=None):
     related = action_services(name, action, services)
-    if action not in ("d", "a"):
+    if action not in (SETUP_SERVICE, SETUP_AUTH):
         # 일반 실행 요청의 대상 자체는 TUI에서 별도로 검사한다.
         related.pop(name)
     missing = [k for k in related if k not in states]
     if missing:
         return "상태 조회 중 · " + ", ".join(missing), ""
-    if action == "a":
+    if action == SETUP_AUTH:
         spec = services[name]
         if not spec.get("auth_setup") or spec.get("profile") != GAME_API_PROFILE:
             return "인증 Setup 미등록", ""
@@ -636,7 +648,7 @@ def dependency_notice(name, action, services, states, health=None):
             return "인증 Setup 전에 api를 종료하세요.", ""
         if needs_setup(spec, game_only=True):
             return "게임 환경 전체 Setup 필요 · u → d → y", ""
-    if action in ("s", "r") or (action in ("d", "a") and services[name].get("profile") in (GAME_API_PROFILE, GAME_WORKER_PROFILE)):
+    if requires_service_dependencies(action, services[name]):
         for dep in services[name].get("requires", []):
             # Reuse the last screen snapshot. Confirmed actions always recheck live.
             if health is not None and dep in health and health[dep] != HEALTH_SETUP:
@@ -647,14 +659,14 @@ def dependency_notice(name, action, services, states, health=None):
                 if not isinstance(states[dep], Container) and active(states[dep]):
                     return f"먼저 {dep} 준비 확인 · {result.detail}", ""
                 return "먼저 " + next_step(dep, services, states), ""
-    if action in ("s", "r") and needs_setup(services[name]):
+    if action in (START_SERVICE, RESTART_SERVICE) and needs_setup(services[name]):
         return setup_hint(name, services[name]), ""
-    if action == "d" and services[name].get("profile") == AUTH_PROVIDER_PROFILE and active(states[name]):
+    if action == SETUP_SERVICE and services[name].get("profile") == AUTH_PROVIDER_PROFILE and active(states[name]):
         return "인증 서비스 종료 후 Setup을 실행하세요.", ""
-    if action == "d" and services[name].get("profile") in (GAME_API_PROFILE,GAME_WORKER_PROFILE):
-        if any(active(states[k]) for k,s in services.items() if s.get("profile") in (GAME_API_PROFILE,GAME_WORKER_PROFILE)):
+    if action == SETUP_SERVICE and services[name].get("profile") in GAME_PROFILES:
+        if any(active(states[k]) for k,s in services.items() if s.get("profile") in GAME_PROFILES):
             return "Setup 전에 api와 worker를 종료하세요.", ""
-    if action in ("x", "r"):
+    if action in (STOP_SERVICE, RESTART_SERVICE):
         users = [key for key in dependents(name, services) if active(states[key])]
         if any(services[k].get("profile") == ASSET_PROFILE or services[k].get("publish_on_stop")
                for k in users):

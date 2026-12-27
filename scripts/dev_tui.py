@@ -30,7 +30,22 @@ COMMAND_FIELD = "command"
 FLAGS_FIELD = "flags"
 STATUS_REFRESH_SECONDS = 30
 SETUP_KEY = "u"
-SERVICE_SETUP_KEY = "d"
+START_KEY = infra.START_SERVICE
+STOP_KEY = infra.STOP_SERVICE
+RESTART_KEY = infra.RESTART_SERVICE
+AUTH_SETUP_KEY = infra.SETUP_AUTH
+SERVICE_SETUP_KEY = infra.SETUP_SERVICE
+WORKSPACE_SETUP_KEY = "w"
+INSTALL_MISSING_KEY = "f"
+MARK_SERVICE_KEY = "m"
+BATCH_PROGRESS_KEY = "b"
+MARK_GROUP_KEY = "g"
+BATCH_PLAN_KEY = "t"
+CANCEL_KEY = "c"
+QUIT_KEY = "q"
+CONFIRM_KEY = "y"
+MARK_ALL_KEY = "a"
+CLEAR_MARKS_KEY = "c"
 
 
 def asset_profile():
@@ -531,15 +546,15 @@ def perform(name, spec, action, expected, logs, target=None):
     watch, owners, opened = current()
     if (watch, owners, opened) != expected:
         raise ValueError("상태 변경됨. 다시 선택하세요")
-    if action == "x" and not owners and opened:
+    if action == STOP_KEY and not owners and opened:
         return stop_external(spec, target)
     with infra.open_log(logs / (name + ".log"), spec) as log:
         io = dict(cwd=spec["cwd"], stdin=subprocess.DEVNULL, stdout=log,
                   stderr=subprocess.STDOUT, start_new_session=True)
-        if action == "r" and spec.get("restart"):
+        if action == RESTART_KEY and spec.get("restart"):
             subprocess.run(spec["restart"], check=True, timeout=120, **io)
             return "재시작 명령 완료"
-        if action in ("r", "x"):
+        if action in (RESTART_KEY, STOP_KEY):
             if len(owners) != 1:
                 raise ValueError("TUI가 시작한 서비스만 종료 가능")
             pid = next(iter(owners))
@@ -562,7 +577,7 @@ def perform(name, spec, action, expected, logs, target=None):
                     break
             else:
                 raise ValueError("종료 대기 초과. 로그 확인 필요")
-            if action == "x":
+            if action == STOP_KEY:
                 return "종료됨"
         watch, owners, opened = current()
         if watch or owners or opened:
@@ -733,16 +748,16 @@ def install_missing(logs, services, name, expected) -> SetupResult:
 
 def run_setup(logs, name, spec, target) -> SetupResult:
     root = logs.parent
-    if target == "w":
+    if target == WORKSPACE_SETUP_KEY:
         command = [sys.executable, "-u", "scripts/workspace.py", "setup"]
         cwd, filename = root, "workspace.setup.log"
     else:
         if spec.get("profile") == infra.ASSET_PROFILE and any(snapshot({name: spec})[name]):
             raise ValueError("에셋 API와 실행기를 먼저 종료하세요.")
-        command = spec["auth_setup" if target == "a" else "setup"]
+        command = spec["auth_setup" if target == AUTH_SETUP_KEY else "setup"]
         cwd, filename = spec["cwd"], f"{name}.service-setup.log"
     path = logs / filename
-    with (path.open("ab") if target == "w" else infra.open_log(path, spec, setup=True)) as log:
+    with (path.open("ab") if target == WORKSPACE_SETUP_KEY else infra.open_log(path, spec, setup=True)) as log:
         log.write(f"\n{time.ctime()}  {infra.display_command(command)}\n".encode())
         log.flush()
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -807,8 +822,8 @@ def dependency_lines(name, services, states, health=None):
             yield infra.next_step(dep, services, states) if dep in states else f"{dep} 조회 중"
         if deps:
             yield f"선행 서비스 준비 후 {name} 시작 (s → y)"
-    for action, label in (("d", "Setup"), ("s", "시작"), ("x", "종료"), ("r", "재시작")):
-        if action == "d" and not spec.get("setup"):
+    for action, label in ((SERVICE_SETUP_KEY, "Setup"), (START_KEY, "시작"), (STOP_KEY, "종료"), (RESTART_KEY, "재시작")):
+        if action == SERVICE_SETUP_KEY and not spec.get("setup"):
             continue
         reason, warning = infra.dependency_notice(name, action, services, states, health)
         if reason or warning:
@@ -877,16 +892,16 @@ def unavailable(action, state, spec, target=None):
     if isinstance(state, infra.Container):
         return infra.blocked(action, state, spec)
     watch, owners, opened = state
-    if action == "s":
+    if action == START_KEY:
         if watch or owners:
             return "이미 실행 중입니다."
         if opened:
             return f"포트 {spec['port']} 사용 중. 기존 서비스를 확인하세요."
-    elif action == "x" and not owners and opened:
+    elif action == STOP_KEY and not owners and opened:
         if not target or target.pid in (1, os.getpid()):
             return f"포트 {spec['port']}의 단일 소유 PID를 확인할 수 없습니다."
-    elif not owners and not (action == "r" and spec.get("restart")):
-        return "외부 서비스는 열린 포트에서 x로 종료하세요." if action == "r" else "종료할 서버가 없습니다."
+    elif not owners and not (action == RESTART_KEY and spec.get("restart")):
+        return "외부 서비스는 열린 포트에서 x로 종료하세요." if action == RESTART_KEY else "종료할 서버가 없습니다."
     return ""
 
 
@@ -955,7 +970,7 @@ def confirmed_action(services, name, action, expected, logs, target, warning):
     reason, current_warning = infra.dependency_notice(name, action, services, snapshot(related))
     if reason or warning != current_warning:
         raise ValueError(reason or "연결 서비스가 변경됐습니다. 다시 확인하세요.")
-    if action in (SERVICE_SETUP_KEY, "a"):
+    if action in (SERVICE_SETUP_KEY, AUTH_SETUP_KEY):
         return run_setup(logs, name, spec, action)
     return perform(name, spec, action, expected, logs, target)
 
@@ -1007,7 +1022,7 @@ def batch_plan(services, states, targets=None, *, stop=False):
                 if change and infra.needs_setup(spec):
                     raise ValueError(infra.setup_hint(name, spec))
             if change:
-                reason = unavailable("x" if stop else "s", state, spec)
+                reason = unavailable(STOP_KEY if stop else START_KEY, state, spec)
                 if reason:
                     raise ValueError(f"{name} · {reason}")
             plan.append(BatchItem(index, name, change, state))
@@ -1040,7 +1055,7 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
     related = {name: services[name] for name in names}
     if stop:
         for name in names:
-            related.update(infra.action_services(name, "x", services))
+            related.update(infra.action_services(name, STOP_KEY, services))
     current = batch_plan(services, snapshot(related), names, stop=stop)
     if current != plan:
         raise ValueError("서비스 상태 변경 · 계획을 다시 확인하세요.")
@@ -1053,7 +1068,7 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
             if item.change:
                 report(prefix + (" 종료 중" if stop else " 시작 중"))
                 check_cancel()
-                confirmed_action(services, name, "x" if stop else "s", item.expected, logs, None, "")
+                confirmed_action(services, name, STOP_KEY if stop else START_KEY, item.expected, logs, None, "")
             if stop:
                 after = snapshot({name: spec})[name]
                 if isinstance(after, infra.Container) and after.phase not in infra.STOPPED_CONTAINER_PHASES:
@@ -1170,7 +1185,7 @@ def console(screen, services, logs, repositories=()):
     job_label = ""
     log_refresh = 0
     message = ""
-    actions = {"s": "시작", "r": "재시작", "x": "종료"}
+    actions = {START_KEY: "시작", RESTART_KEY: "재시작", STOP_KEY: "종료"}
 
     def open_plan(keys, stop):
         nonlocal panel, offset, plan, preview, batch_request, progress
@@ -1307,9 +1322,9 @@ def console(screen, services, logs, repositories=()):
                 line(0, "최소 36열 × 10행 필요")
                 line(1, "q 닫기")
                 key = wait_for_input()
-                if key == ord("c") and cancel is not None:
+                if key == ord(CANCEL_KEY) and cancel is not None:
                     cancel.set()
-                if key == ord("q") and not job:
+                if key == ord(QUIT_KEY) and not job:
                     return
                 continue
 
@@ -1362,7 +1377,7 @@ def console(screen, services, logs, repositories=()):
                     line(y, row, style)
                 line(height - 1, footer, curses.A_REVERSE | colors["title"])
                 key = wait_for_input()
-                if panel is ConsolePanel.BATCH_PLAN and key == ord("y") and plan and not job:
+                if panel is ConsolePanel.BATCH_PLAN and key == ord(CONFIRM_KEY) and plan and not job:
                     cancel = Event()
                     progress = []
                     job_label = "일괄 종료" if batch_request[1] else "일괄 시작"
@@ -1371,35 +1386,35 @@ def console(screen, services, logs, repositories=()):
                     job = pool.submit(run_batch, services, logs, plan, stop=batch_request[1],
                                       report=progress.append, cancel=cancel)
                     panel, follow, offset = ConsolePanel.BATCH_PROGRESS, True, 0
-                elif panel in BATCH_PANELS and key == ord("t") and not job:
+                elif panel in BATCH_PANELS and key == ord(BATCH_PLAN_KEY) and not job:
                     open_plan(*batch_request)
-                elif key == ord("c") and cancel is not None:
+                elif key == ord(CANCEL_KEY) and cancel is not None:
                     cancel.set()
                     progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
                 elif panel is ConsolePanel.SETUP and key == ord(SERVICE_SETUP_KEY) and not spec.get("setup"):
                     message, panel, message_style = f"{name} Setup 명령 미등록", None, colors["warning"]
-                elif panel is ConsolePanel.SETUP and key in (ord("f"), ord("w"), ord("a")) and name not in checked:
+                elif panel is ConsolePanel.SETUP and key in (ord(INSTALL_MISSING_KEY), ord(WORKSPACE_SETUP_KEY), ord(AUTH_SETUP_KEY)) and name not in checked:
                     message, panel, message_style = f"{name} 상태 조회 중", None, colors["warning"]
-                elif panel is ConsolePanel.SETUP and key == ord("f") and infra.workflow_mode(spec):
+                elif panel is ConsolePanel.SETUP and key == ord(INSTALL_MISSING_KEY) and infra.workflow_mode(spec):
                     steps = infra.workflow_install_plan(spec)
                     if steps:
-                        pending = "f", steps, None, ""
+                        pending = INSTALL_MISSING_KEY, steps, None, ""
                         message = "설치? [y/N] " + " → ".join(step.label for step in steps)
                     else:
                         message = "설치할 항목이 없습니다. u에서 수동 준비 항목을 확인하세요."
                     panel = None
-                elif panel is ConsolePanel.SETUP and (key == ord("w") or (key == ord(SERVICE_SETUP_KEY) and spec.get("setup"))
-                                          or (key == ord("a") and spec.get("auth_setup"))):
-                    if key != ord("w"):
+                elif panel is ConsolePanel.SETUP and (key == ord(WORKSPACE_SETUP_KEY) or (key == ord(SERVICE_SETUP_KEY) and spec.get("setup"))
+                                          or (key == ord(AUTH_SETUP_KEY) and spec.get("auth_setup"))):
+                    if key != ord(WORKSPACE_SETUP_KEY):
                         reason = setup_block_reason(name, chr(key), services, checked, health)
                         if reason:
                             message, panel, message_style = reason, None, colors["warning"]
                             continue
-                    target = "워크스페이스" if key == ord("w") else name
+                    target = "워크스페이스" if key == ord(WORKSPACE_SETUP_KEY) else name
                     pending = chr(key), None, None, ""
-                    message = "api 인증 DB 설정만 적용? [y/N]" if key == ord("a") else f"{target} Setup 실행? [y/N]"
+                    message = "api 인증 DB 설정만 적용? [y/N]" if key == ord(AUTH_SETUP_KEY) else f"{target} Setup 실행? [y/N]"
                     panel = None
-                elif key in (27, ord("q"), ord("?"), ord("h")):
+                elif key in (27, ord(QUIT_KEY), ord("?"), ord("h")):
                     panel = None
                 elif panel is ConsolePanel.LOG and key == 9:
                     history = 0
@@ -1541,7 +1556,7 @@ def console(screen, services, logs, repositories=()):
                     elif health.get(name) == "MODE!":
                         hint = "Vite 모드 불일치 · frontend 재기동 필요"
                     elif not infra.active(states[name]):
-                        reason, _ = infra.dependency_notice(name, "s", services, checked, health)
+                        reason, _ = infra.dependency_notice(name, START_KEY, services, checked, health)
                         hint = reason or hint + "  ·  s → y 시작"
                 line(height - 4, f" i 전체 시작 {stages[name]}단계 · " + hint, colors["title"])
             if job:
@@ -1586,7 +1601,7 @@ def console(screen, services, logs, repositories=()):
                 if key == ord(SETUP_KEY) and not job:
                     panel, offset = ConsolePanel.SETUP, 0
                     continue
-                if key == ord("q") and not job:
+                if key == ord(QUIT_KEY) and not job:
                     return
                 destination = navigation_index(key, index, len(tree), rows)
                 if destination is not None:
@@ -1598,15 +1613,15 @@ def console(screen, services, logs, repositories=()):
                 pending = None
                 message_style = 0
                 message = "취소됨"
-                if char == "y":
+                if char == CONFIRM_KEY:
                     started = time.monotonic()
                     job_names = (name,)
-                    job_label = "워크스페이스" if action == "w" else name
+                    job_label = "워크스페이스" if action == WORKSPACE_SETUP_KEY else name
                     job_label += " " + actions.get(action, "Setup")
-                    if action == "w":
+                    if action == WORKSPACE_SETUP_KEY:
                         job = pool.submit(run_setup, logs, name, spec, action)
                         message = "Setup 실행 중"
-                    elif action == "f":
+                    elif action == INSTALL_MISSING_KEY:
                         job = pool.submit(install_missing, logs, services, name, expected)
                         message = "누락 항목 설치 중"
                     elif isinstance(target, Process):
@@ -1616,29 +1631,29 @@ def console(screen, services, logs, repositories=()):
                         job = pool.submit(confirmed_action, services, name, action, expected, logs, target, warning)
                         message = f"{job_label} 중"
                 continue
-            if char == "c" and cancel is not None:
+            if char == CANCEL_KEY and cancel is not None:
                 cancel.set()
                 progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
                 continue
-            if char == "b" and progress:
+            if char == BATCH_PROGRESS_KEY and progress:
                 panel, follow, offset = ConsolePanel.BATCH_PROGRESS, True, 0
                 continue
-            if not job and char in ("a", "c"):
-                marked = set(names) if char == "a" and len(marked) < len(names) else set()
+            if not job and char in (MARK_ALL_KEY, CLEAR_MARKS_KEY):
+                marked = set(names) if char == MARK_ALL_KEY and len(marked) < len(names) else set()
                 message = ""
                 continue
-            if not job and marked and not selected and char in ("s", "x"):
-                open_plan(marked, char == "x")
+            if not job and marked and not selected and char in (START_KEY, STOP_KEY):
+                open_plan(marked, char == STOP_KEY)
                 continue
-            if not job and char in ("m", "g", "t"):
-                if char == "t":
+            if not job and char in (MARK_SERVICE_KEY, MARK_GROUP_KEY, BATCH_PLAN_KEY):
+                if char == BATCH_PLAN_KEY:
                     if batch_request:
                         open_plan(*batch_request)
                 elif selected:
                     message = "상위 서비스에서 일괄 작업을 선택하세요."
-                elif char == "m":
+                elif char == MARK_SERVICE_KEY:
                     marked.symmetric_difference_update([name])
-                elif char == "g":
+                elif char == MARK_GROUP_KEY:
                     marked = {k for k in names if services[k]["group"] == spec["group"]}
                 continue
             requested_panel = requested_console_panel(char, job_running=bool(job))
@@ -1647,7 +1662,7 @@ def console(screen, services, logs, repositories=()):
                 offset = tab = history = log_refresh = 0
                 follow = True
                 continue
-            if char == "q" and not job:
+            if char == QUIT_KEY and not job:
                 return
             destination = navigation_index(key, index, len(tree), rows)
             if destination is not None:
@@ -1668,7 +1683,7 @@ def console(screen, services, logs, repositories=()):
                     continue
                 message_style = colors["warning"]
                 if selected:
-                    if char != "x":
+                    if char != STOP_KEY:
                         message = "시작·재시작은 상위 서비스에서 실행하세요."
                     elif not selected.start or selected.pid in (1, os.getpid()):
                         message = "PID를 확인할 수 없어 종료하지 않습니다."
@@ -1683,11 +1698,11 @@ def console(screen, services, logs, repositories=()):
                 pending = char, states[name], listener, warning
                 message = f"{name} {actions[char]}? [y/N]"
                 if spec.get("profile") == infra.ASSET_PROFILE:
-                    note = {"x": "종료 발행", "s": "원장 동기화", "r": "발행 후 동기화"}
+                    note = {STOP_KEY: "종료 발행", START_KEY: "원장 동기화", RESTART_KEY: "발행 후 동기화"}
                     message = f"{name} {actions[char]} · {note[char]}? [y/N]"
                 if warning:
                     message = f"{name} {actions[char]}? {warning} [y/N]"
-                if char == "x" and "container" not in spec and not states[name][1] and listener:
+                if char == STOP_KEY and "container" not in spec and not states[name][1] and listener:
                     verb = "종료 발행" if spec.get("profile") == infra.ASSET_PROFILE else "종료"
                     message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
             elif char == " " and inspection is None:

@@ -357,6 +357,14 @@ class DevCommandsTest(unittest.TestCase):
                 self.config.write_text(current)
                 self.assertEqual(bool(doctor.check(self.root, "game")), mode != "game-dev")
                 self.assertEqual(self.config.read_text(), current)
+            # 형식이 잘못된 템플릿은 진단 결과에만 남기고 설정 내용은 노출하지 않는다.
+            self.config.write_text(config)
+            template = self.root / "examples/dev.game.yaml"
+            malformed = yaml.safe_load(config)
+            malformed["services"]["api"] = ["DEMO_SECRET"]
+            template.write_text(yaml.safe_dump(malformed))
+            self.assertIn("서비스 설정", doctor.check(self.root, "game"))
+            self.assertNotIn("DEMO_SECRET", output.getvalue())
             self.assertIn("로컬 점검 목록", doctor.check(self.root, "private"))
             self.assertFalse((self.root / ".dev-tui").exists())
 

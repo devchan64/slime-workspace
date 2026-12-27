@@ -436,6 +436,27 @@ exec "$REAL_GIT" "$@"
         return subprocess.run([sys.executable, "source/workspace.py", "setup", "--locked"],
                               cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15)
 
+    def test_invalid_local_config_stops_before_clone_without_echoing_contents(self):
+        for invalid in ("repositories: [PRIVATE_VALUE", "repositories: [PRIVATE_VALUE]", "repositories: {1: bad}"):
+            (self.root / "workspace.local.yaml").write_text(invalid)
+            result = subprocess.run(
+                [sys.executable, "source/workspace.py", "setup"], cwd=self.root, env=self.env,
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("workspace.local.yaml", result.stderr)
+            self.assertNotIn("PRIVATE_VALUE", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(self.checkout.exists())
+
+    def test_missing_public_repository_mapping_is_a_configuration_error(self):
+        (self.root / "workspace.yaml").write_text("branch: main")
+        result = self.install()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("workspace.yaml", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.checkout.exists())
+
     def test_status_reports_missing_without_cloning(self):
         (self.root / "workspace.local.yaml").unlink()
         result = subprocess.run(

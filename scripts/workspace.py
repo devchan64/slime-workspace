@@ -12,6 +12,8 @@ except ImportError:
     sys.exit("PyYAML을 불러올 수 없습니다. README.md의 시작하기에서 가상환경을 준비하고 "
              ".venv/bin/python -m pip install PyYAML==6.0.3 을 실행하세요.")
 
+WORKSPACE_FILE = "workspace.yaml"
+LOCAL_WORKSPACE_FILE = "workspace.local.yaml"
 LOCK_FILE = "workspace.lock.yaml"
 VERIFIED = "verified"
 COMMIT_ID = re.compile("[0-9a-f]{40}")
@@ -29,6 +31,30 @@ REMOTE_PREFIXES = (HTTPS_PREFIX, "git@github.com:", "ssh://git@github.com/")
 REPOSITORIES = "repositories"
 LOCK_STATUS = "status"
 LOCK_COMMITS = "commits"
+
+
+def read_workspace_config(path: Path) -> dict:
+    """복제 전에 저장소 목록의 형식을 확인하고 오류 메시지에는 로컬 설정 원문을 남기지 않는다."""
+    try:
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        config = yaml.load(path.read_text(), Loader=loader)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError(f"{path.name} 파일과 YAML 형식을 확인하세요.") from None
+    repositories = config.get(REPOSITORIES) if isinstance(config, dict) else None
+    if not isinstance(repositories, dict) or not all(
+        isinstance(name, str) and isinstance(repo, str) for name, repo in repositories.items()
+    ):
+        raise ValueError(f"{path.name} 저장소 이름과 경로 목록을 확인하세요.")
+    return config
+
+
+def load_workspace(root: Path, *, locked: bool) -> dict:
+    """잠금 설치는 로컬 설정이 손상된 경우에도 공개 목록만 사용한다."""
+    config = read_workspace_config(root / WORKSPACE_FILE)
+    local = root / LOCAL_WORKSPACE_FILE
+    if not locked and local.is_file():
+        config[REPOSITORIES].update(read_workspace_config(local)[REPOSITORIES])
+    return config
 
 
 def read_locked_commits(path, repositories):
@@ -85,18 +111,17 @@ if args.action == "dev-commands":
                     print(f"  {label}  {display_command(spec[key])}")
     sys.exit(0)
 
-safe_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-config = yaml.load((root / "workspace.yaml").read_text(), Loader=safe_loader)
-local = root / "workspace.local.yaml"
+try:
+    config = load_workspace(root, locked=args.locked)
+except ValueError as error:
+    parser.error(str(error))
+
 locked_commits = {}
 if args.locked:
     try:
         locked_commits = read_locked_commits(root / LOCK_FILE, config[REPOSITORIES])
     except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(f"{LOCK_FILE} 오류 — {error}")
-elif local.is_file():
-    config[REPOSITORIES].update(yaml.load(local.read_text(), Loader=safe_loader)[REPOSITORIES])
-
 if args.action in ("tui", "dev-status"):
     from dev_tui import main
     sys.exit(main(root, args.action == "dev-status", config[REPOSITORIES]))

@@ -1,6 +1,7 @@
 """Linux development watchdog console."""
 import curses
 import fcntl
+import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -28,7 +29,12 @@ else:
 
 COMMAND_FIELD = "command"
 FLAGS_FIELD = "flags"
-STATUS_REFRESH_SECONDS = 30
+REFRESH_FILE = "refresh.json"
+STATUS_REFRESH_SECONDS = 3
+LOG_REFRESH_SECONDS = 0.5
+SERVICE_INTERVALS = (1, 2, 3, 5, 10, 15, 30, 60)
+LOG_INTERVALS = (0.2, 0.5, *SERVICE_INTERVALS)
+INTERVAL_STEPS = {ord("["): -1, ord("]"): 1}
 SETUP_KEY = "u"
 START_KEY = infra.START_SERVICE
 STOP_KEY = infra.STOP_SERVICE
@@ -43,6 +49,7 @@ MARK_GROUP_KEY = "g"
 BATCH_PLAN_KEY = "t"
 CANCEL_KEY = "c"
 QUIT_KEY = "q"
+SPACE_KEY = " "
 CONFIRM_KEY = "y"
 MARK_ALL_KEY = "a"
 CLEAR_MARKS_KEY = "c"
@@ -601,12 +608,13 @@ def help_lines(name, spec, width):
         "  m 선택 전환  g 그룹 선택  a 전체 선택·해제  c 해제",
         "  대소문자 구분 없음 · 선택 표시가 있으면 s/x로 일괄 계획 열기",
         "  y 계획 실행  c 중단 요청  b 진행 기록  t 이전 대상 다시 계획",
-        "  STEP 전체 시작 단계  * 일괄 선택  Space 새로고침",
+        "  STEP 전체 시작 단계  * 일괄 선택  Space 자동 갱신",
         "  i 생성 순서 · 선행 조건 · 연결 서비스 · 차단 사유",
-        "  l 로그 보기    Tab 로그 전환    End 최신 로그 따라가기",
+        "  l 로그 보기    Tab 로그 전환    Space 실시간 ON/OFF    End 최신",
         "  PgUp/PgDn 페이지 이동    Esc 또는 q 목록 복귀",
         "  u Setup 열기    w 저장소 준비    d 선택 서비스 준비",
-        f"  ↑/↓ 또는 k/j  서비스 선택    Space  즉시 갱신 (기본 {STATUS_REFRESH_SECONDS}초)",
+        "  ↑/↓ 또는 k/j  서비스 선택    Space 자동 ON/OFF",
+        "  목록·로그에서 [ 주기 단축  ] 주기 연장  (화면별 저장)",
         "  ← 접기    → 펼치기    Enter 접기·펼치기 전환",
         "  s 시작    r 재시작    x 종료    y 확인    다른 키 취소",
         "  상위 행은 서비스 제어, 하위 행은 선택 PID만 종료",
@@ -679,8 +687,7 @@ def service_footer(width, all_marked, busy):
     toggle = "전체해제" if all_marked else "전체선택"
     if width < 56:
         return f" a {toggle} m 선택 g 그룹 ? l q"
-    footer = f" a {toggle}  m 선택  g 그룹  ? 도움말  l 로그  q 닫기"
-    return footer + ("  Space 새로고침" if width >= 72 else "")
+    return f" a {toggle}  m 선택  g 그룹  ? 도움말  l 로그  q 닫기"
 
 
 def cell_width(char):
@@ -1162,6 +1169,52 @@ def requested_console_panel(key: str, *, job_running: bool) -> ConsolePanel | No
     return panel
 
 
+class RefreshSettings(NamedTuple):
+    services: bool = True
+    logs: bool = True
+    service_seconds: float = STATUS_REFRESH_SECONDS
+    log_seconds: float = LOG_REFRESH_SECONDS
+
+
+def adjust_interval(seconds: float, choices: tuple[float, ...], step: int) -> float:
+    """최소·최대 주기에서는 같은 방향의 추가 입력을 무시한다."""
+    index = choices.index(seconds) + step
+    return choices[max(0, min(index, len(choices) - 1))]
+
+
+def load_refresh_settings(directory: Path) -> RefreshSettings:
+    """설정이 없거나 손상된 항목은 기본값인 자동 갱신을 사용한다."""
+    try:
+        values = json.loads((directory / REFRESH_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return RefreshSettings()
+    if not isinstance(values, dict):
+        return RefreshSettings()
+    defaults = RefreshSettings()
+    settings = defaults._replace(**{
+        field: values[field] for field in defaults._fields if field in values
+    })
+
+    def valid_interval(value, choices, default):
+        # JSON의 true가 숫자 1과 같게 비교되는 것을 막는다.
+        return value if type(value) in (int, float) and value in choices else default
+
+    return RefreshSettings(
+        services=settings.services if isinstance(settings.services, bool) else defaults.services,
+        logs=settings.logs if isinstance(settings.logs, bool) else defaults.logs,
+        service_seconds=valid_interval(settings.service_seconds, SERVICE_INTERVALS, defaults.service_seconds),
+        log_seconds=valid_interval(settings.log_seconds, LOG_INTERVALS, defaults.log_seconds),
+    )
+
+
+def save_refresh_settings(directory: Path, settings: RefreshSettings) -> None:
+    """TUI 단일 실행 잠금 안에서 완성된 설정만 교체한다."""
+    path = directory / REFRESH_FILE
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(settings._asdict()) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
 def console(screen, services, logs, repositories=()):
     colors = palette()
     message_style = 0
@@ -1182,6 +1235,7 @@ def console(screen, services, logs, repositories=()):
     follow = True
     lines_cache = []
     log_width = 0
+    log_rows = []
     job_label = ""
     log_refresh = 0
     message = ""
@@ -1212,6 +1266,18 @@ def console(screen, services, logs, repositories=()):
     targets, health = {}, {}
     groups = {name: () for name in names}
     refresh = float("inf")
+    auto_refresh, log_auto_refresh, service_seconds, log_seconds = load_refresh_settings(logs)
+    save_failed = False
+
+    def persist_refresh():
+        nonlocal save_failed
+        try:
+            settings = RefreshSettings(auto_refresh, log_auto_refresh, service_seconds, log_seconds)
+            save_refresh_settings(logs, settings)
+            save_failed = False
+        except OSError:
+            save_failed = True
+
     updated = "--:--:--"
 
     def start_inspection():
@@ -1227,6 +1293,10 @@ def console(screen, services, logs, repositories=()):
 
     def wait_for_input():
         """키 입력, 새 서비스 행, 로그 또는 작업 진행 표시 시점까지 기다린다."""
+        # 복사 중에는 상태 검사나 작업 진행 타이머로 화면을 다시 그리지 않는다.
+        if panel is ConsolePanel.LOG and not follow:
+            screen.timeout(-1)
+            return read_key(screen)
         if loading or inspection is not None:
             screen.refresh()
         if loading and inspection is None:
@@ -1247,9 +1317,12 @@ def console(screen, services, logs, repositories=()):
         elif refresh_paused():
             screen.timeout(-1)
         else:
-            deadline = refresh
-            if panel is ConsolePanel.LOG and log_refresh > time.monotonic():
+            deadline = refresh if auto_refresh else float("inf")
+            if panel is ConsolePanel.LOG:
                 deadline = min(deadline, log_refresh)
+            if deadline == float("inf"):
+                screen.timeout(-1)
+                return read_key(screen)
             screen.timeout(max(1, int((deadline - time.monotonic()) * 1000) + 1))
         return read_key(screen)
 
@@ -1280,7 +1353,7 @@ def console(screen, services, logs, repositories=()):
                 checked = states
                 loading = False
                 updated = time.strftime("%H:%M:%S")
-                refresh = time.monotonic() + STATUS_REFRESH_SECONDS
+                refresh = time.monotonic() + service_seconds
                 inspection = None
                 updates = None
             while updates is not None and not updates.empty():
@@ -1296,7 +1369,7 @@ def console(screen, services, logs, repositories=()):
                     health[key] = detail
                 else:
                     health.pop(key, None)
-            if inspection is None and not refresh_paused() and time.monotonic() >= refresh:
+            if auto_refresh and inspection is None and not refresh_paused() and time.monotonic() >= refresh:
                 start_inspection()
             tree = tree_rows(groups, folded)
             if selection not in tree:
@@ -1349,14 +1422,23 @@ def console(screen, services, logs, repositories=()):
                     lines = list(wrap_rows(dependency_lines(name, services, checked, health), width - 1))
                 elif panel is ConsolePanel.LOG:
                     filename = (f"{name}.log", f"{name}.service-setup.log", "workspace.setup.log")[tab]
-                    if time.monotonic() >= log_refresh or log_width != width:
-                        log_label, rows, archives = log_view(logs / filename, spec, tab, history)
-                        lines_cache = list(wrap_rows(rows, width - 1))
+                    opening_log = log_refresh == 0
+                    if opening_log or (follow and time.monotonic() >= log_refresh):
+                        log_label, log_rows, archives = log_view(logs / filename, spec, tab, history)
+                        log_refresh = time.monotonic() + log_seconds
+                        log_width = 0
+                    if log_width != width:
+                        lines_cache = list(wrap_rows(log_rows, width - 1))
                         log_width = width
-                        log_refresh = time.monotonic() + 1
                     lines = lines_cache
-                    footer = (" p 이전/현재 " if archives else "") + " Tab 전환  End 최신  Esc 닫기"
-                    if follow:
+                    mode = "ON" if follow else "OFF"
+                    footer = f" Space 실시간 {mode}  [ ] {log_seconds:g}초"
+                    if not follow:
+                        footer += " · 복사 가능"
+                    footer += (" p 이전/현재 " if archives else "") + " Tab 전환  End 최신  Esc 닫기"
+                    if save_failed:
+                        footer = " 설정 저장 실패 " + footer
+                    if follow or opening_log:
                         offset = max(0, len(lines) - size)
                 else:
                     lines = list(help_lines(name, spec, width - 1))
@@ -1416,16 +1498,29 @@ def console(screen, services, logs, repositories=()):
                     panel = None
                 elif key in (27, ord(QUIT_KEY), ord("?"), ord("h")):
                     panel = None
+                elif panel is ConsolePanel.LOG and key in INTERVAL_STEPS:
+                    interval = adjust_interval(log_seconds, LOG_INTERVALS, INTERVAL_STEPS[key])
+                    if interval != log_seconds:
+                        log_seconds = interval
+                        log_refresh = time.monotonic() + log_seconds
+                        persist_refresh()
+                elif panel is ConsolePanel.LOG and key in (ord(SPACE_KEY), curses.KEY_END):
+                    follow = key == curses.KEY_END or not follow
+                    log_auto_refresh = follow
+                    persist_refresh()
+                    if follow:
+                        log_refresh = 0
                 elif panel is ConsolePanel.LOG and key == 9:
                     history = 0
                     tab = (tab + 1) % 3
-                    follow, log_refresh = True, 0
+                    log_refresh = 0
                 elif panel is ConsolePanel.LOG and key == ord("p"):
                     history = (history + 1) % (archives + 1)
-                    follow, log_refresh = True, 0
+                    log_refresh = 0
                 elif key in (curses.KEY_DOWN, ord("j"), curses.KEY_NPAGE, curses.KEY_END):
                     offset = limit if key == curses.KEY_END else min(limit, offset + (size if key == curses.KEY_NPAGE else 1))
-                    follow = offset == limit
+                    if panel is not ConsolePanel.LOG:
+                        follow = offset == limit
                 elif key in (curses.KEY_UP, ord("k"), curses.KEY_PPAGE, curses.KEY_HOME):
                     offset = 0 if key == curses.KEY_HOME else max(0, offset - (size if key == curses.KEY_PPAGE else 1))
                     follow = False
@@ -1444,12 +1539,16 @@ def console(screen, services, logs, repositories=()):
             title = f" SLIME  INFRA {healthy}/{len(containers) + len(providers)}  DEV {count}/{len(watchdogs)}"
             if marked:
                 title = f" 선택 {len(marked)}  " + title
+            mode = "ON" if auto_refresh else "OFF"
+            title = f" Space 자동 {mode}  [ ] {service_seconds:g}초  " + title
             if width >= 56:
-                title += f"    {updated}  ·  {STATUS_REFRESH_SECONDS}s"
+                title += f"    {updated}"
                 if width >= 74:
                     title += f"   {index + 1}/{len(tree)}행"
             if inspection and not loading:
                 title = " 조회 중 ·" + title
+            if save_failed:
+                title = " 설정 저장 실패 " + title
             line(0, title, curses.A_BOLD | colors["title"])
             wide = width >= 56
             name_width = 19 if width >= 50 else 11
@@ -1597,6 +1696,20 @@ def console(screen, services, logs, repositories=()):
             key = wait_for_input()
             if key in (-1, curses.KEY_RESIZE):
                 continue
+            if not pending and key in INTERVAL_STEPS:
+                interval = adjust_interval(service_seconds, SERVICE_INTERVALS, INTERVAL_STEPS[key])
+                if interval != service_seconds:
+                    service_seconds = interval
+                    if inspection is None:
+                        refresh = time.monotonic() + service_seconds
+                    persist_refresh()
+                continue
+            if not pending and key == ord(SPACE_KEY):
+                auto_refresh = not auto_refresh
+                persist_refresh()
+                if auto_refresh and inspection is None:
+                    refresh = 0
+                continue
             if name not in states and not pending:
                 if key == ord(SETUP_KEY) and not job:
                     panel, offset = ConsolePanel.SETUP, 0
@@ -1660,7 +1773,7 @@ def console(screen, services, logs, repositories=()):
             if requested_panel is not None:
                 panel = requested_panel
                 offset = tab = history = log_refresh = 0
-                follow = True
+                follow = log_auto_refresh if panel is ConsolePanel.LOG else True
                 continue
             if char == QUIT_KEY and not job:
                 return
@@ -1705,8 +1818,6 @@ def console(screen, services, logs, repositories=()):
                 if char == STOP_KEY and "container" not in spec and not states[name][1] and listener:
                     verb = "종료 발행" if spec.get("profile") == infra.ASSET_PROFILE else "종료"
                     message = f"외부 {verb} :{spec['port']} PID {listener.pid} {listener.command} [y/N]"
-            elif char == " " and inspection is None:
-                refresh = 0
 
 
 def main(root, status, repositories):

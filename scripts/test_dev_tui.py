@@ -263,6 +263,101 @@ class ConsoleTest(unittest.TestCase):
             _, _, health = dev.inspect_services(services)
         self.assertEqual(health, {"api": "/api", "content": "/content"})
 
+    def test_list_and_log_refresh_can_pause_independently(self):
+        import time
+        from unittest.mock import Mock, patch
+
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+        result = ({"test": (set(), set(), False)}, {}, {})
+        keys = iter(" l j  qq")
+        deadline = time.monotonic() + 3
+
+        def read():
+            if time.monotonic() > deadline:
+                self.fail("첫 상태 조회 지연")
+            timeout = screen.timeout.call_args.args[0]
+            if timeout == 15:
+                time.sleep(.002)
+                return -1
+            key = next(keys)
+            if key == "l":
+                self.assertEqual(timeout, -1)
+                clock.monotonic.return_value = 10
+            if key == "j":
+                self.assertEqual(timeout, -1)
+                clock.monotonic.return_value = 20
+                self.assertEqual(log.call_count, 1)
+            return ord(key)
+
+        screen.getch.side_effect = read
+        with (
+            patch.object(dev, "time", clock),
+            patch.object(dev, "inspect_services", return_value=result) as check,
+            patch.object(dev, "log_view", return_value=("test", ["line"], 0)) as log,
+        ):
+            dev.console(screen, {"test": self.spec}, self.logs)
+        self.assertEqual(check.call_count, 1)
+        self.assertEqual(log.call_count, 2)
+        screen.timeout.assert_called_with(-1)
+
+    def test_refresh_settings_survive_reopening_console(self):
+        import time
+        from unittest.mock import Mock, patch
+
+        screen = Mock()
+        screen.getmaxyx.return_value = (18, 100)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        result = ({"test": (set(), set(), False)}, {}, {})
+        deadline = time.monotonic() + 3
+
+        def read():
+            if time.monotonic() > deadline:
+                self.fail("첫 상태 조회 지연")
+            if screen.timeout.call_args.args[0] == 15:
+                time.sleep(.002)
+                return -1
+            key = next(keys)
+            if key == "l":
+                self.assertIn("Space 자동 OFF  [ ] 5초", rows[0])
+            if reopening and key == " ":
+                self.assertIn("실시간 OFF  [ ] 0.2초", rows[17])
+                self.assertIn("line 29", rows[16])
+                self.assertEqual(screen.timeout.call_args.args[0], -1)
+            return ord(key)
+
+        screen.getch.side_effect = read
+        lines = [f"line {i}" for i in range(30)]
+        with (
+            patch.object(dev, "inspect_services", return_value=result),
+            patch.object(dev, "log_view", return_value=("test", lines, 0)),
+        ):
+            reopening = False
+            keys = iter(" ]vl[ qq")
+            dev.console(screen, {"test": self.spec}, self.logs)
+            self.assertEqual(dev.load_refresh_settings(self.logs), (False, False, 5, 0.2))
+            reopening = True
+            keys = iter("l kqq")
+            dev.console(screen, {"test": self.spec}, self.logs)
+            self.assertEqual(dev.load_refresh_settings(self.logs), (False, True, 5, 0.2))
+
+    def test_invalid_refresh_settings_default_to_enabled(self):
+        path = self.logs / "refresh.json"
+        path.write_text("{")
+        self.assertEqual(dev.load_refresh_settings(self.logs), dev.RefreshSettings())
+        path.write_text('{"services": false, "logs": "false"}')
+        self.assertEqual(dev.load_refresh_settings(self.logs), dev.RefreshSettings(services=False))
+
+    def test_refresh_interval_limits_and_invalid_values(self):
+        self.assertEqual(dev.adjust_interval(1, dev.SERVICE_INTERVALS, -1), 1)
+        self.assertEqual(dev.adjust_interval(60, dev.LOG_INTERVALS, 1), 60)
+        path = self.logs / "refresh.json"
+        path.write_text('{"service_seconds": true, "log_seconds": -1}')
+        self.assertEqual(dev.load_refresh_settings(self.logs), dev.RefreshSettings())
+
     def test_periodic_refresh_keeps_old_row_until_its_result_arrives(self):
         import time
         from threading import Event
@@ -391,7 +486,7 @@ class ConsoleTest(unittest.TestCase):
         started, release = Event(), Event()
         screen = Mock()
         screen.getmaxyx.return_value = (11, 90)
-        keys = iter([32, 32, dev.curses.KEY_NPAGE, dev.curses.KEY_END,
+        keys = iter([ord(" "), ord(" "), dev.curses.KEY_NPAGE, dev.curses.KEY_END,
                      dev.curses.KEY_PPAGE, dev.curses.KEY_HOME, ord("q")])
         selections = []
 
@@ -402,7 +497,9 @@ class ConsoleTest(unittest.TestCase):
             return states, {}, {}
 
         def read():
-            if selections:
+            if len(selections) == 1:
+                self.assertEqual(screen.timeout.call_args.args[0], -1)
+            elif selections:
                 self.assertTrue(started.wait(2))
             else:
                 self.assertGreater(screen.timeout.call_args.args[0], 1000)

@@ -251,8 +251,7 @@ def wait_ready(name, spec, *, cancel=None):
         detail = result.detail
         if cancel is not None and cancel.is_set():
             raise InterruptedError(f"{name} 준비 대기 취소")
-        if isinstance(state, infra.Container) and state.phase in (
-                "ERROR", "MULTI", "BUSY", "OTHER", "EXITED", "DEAD"):
+        if isinstance(state, infra.Container) and state.phase in infra.FAILED_START_PHASES:
             raise ValueError(f"{name} 준비 실패 · {detail}")
         if result.ready:
             # A portless worker must survive at least two consecutive polls.
@@ -497,7 +496,12 @@ def stop_child(name, spec, expected, child):
 
 def describe(state, spec=None, listener=None, *, summary=False, health="-"):
     if isinstance(state, infra.Container):
-        mode = {"RUNNING":"UP","EXITED":"OFF","ABSENT":"NEW","CREATED":"INIT"}.get(state.phase, state.phase)
+        mode = {
+            infra.CONTAINER_RUNNING: "UP",
+            infra.CONTAINER_EXITED: "OFF",
+            infra.CONTAINER_ABSENT: "NEW",
+            infra.CONTAINER_CREATED: "INIT",
+        }.get(state.phase, state.phase)
         return f"{mode:6} {'OPEN' if state.opened else '----'}  DOC  {state.health}"
     watch, owners, opened = state
     mode = "DEV" if watch else "WAIT" if owners else "OTHER" if opened else "OFF"
@@ -906,11 +910,11 @@ def palette():
 
 def status_tone(state, spec=None):
     if isinstance(state, infra.Container):
-        if state.phase in ("ABSENT","EXITED","CREATED") and not state.opened:
+        if state.phase in infra.STOPPED_CONTAINER_PHASES and not state.opened:
             return None
-        if state.phase == "ERROR" or state.health == "UNHEALTHY":
+        if state.phase == infra.CONTAINER_ERROR or state.health == infra.CONTAINER_UNHEALTHY:
             return "error"
-        return "ok" if state.opened and state.health == "HEALTHY" else "warning"
+        return "ok" if state.opened and state.health == infra.CONTAINER_HEALTHY else "warning"
     watch, owners, opened = state
     if watch and (opened or (spec and spec.get("profile") == "game-worker")):
         return "ok"
@@ -979,7 +983,7 @@ def batch_plan(services, states, targets=None, *, stop=False):
             container = isinstance(state, infra.Container)
             active = infra.active(state)
             if stop:
-                if container and state.phase not in ("ABSENT", "EXITED", "CREATED", "RUNNING"):
+                if container and state.phase not in infra.BATCH_CONTAINER_PHASES:
                     raise ValueError(f"{name} · {state.phase} 상태 확인 필요")
                 if active:
                     users = [k for k in infra.dependents(name, services)
@@ -1045,7 +1049,7 @@ def run_batch(services, logs, plan, *, stop=False, report=print, cancel=None):
                 confirmed_action(services, name, "x" if stop else "s", item.expected, logs, None, "")
             if stop:
                 after = snapshot({name: spec})[name]
-                if isinstance(after, infra.Container) and after.phase not in ("EXITED", "ABSENT", "CREATED"):
+                if isinstance(after, infra.Container) and after.phase not in infra.STOPPED_CONTAINER_PHASES:
                     raise ValueError(f"종료 확인 실패 · {after.phase}")
                 if infra.active(after):
                     raise ValueError("종료되지 않았습니다. 로그를 확인하세요.")

@@ -802,6 +802,22 @@ with socket.socket() as sock:
         self.assertFalse(dev.unavailable("s", dev.infra.Container("", "ABSENT", False, "-"),
                                         self.infrastructure()["game-db"]))
 
+    def test_container_phase_and_health_have_separate_start_rules(self):
+        spec = self.infrastructure()["redis"]
+        for phase, health, expected_phase, can_start in (
+            ("running", "none", "RUNNING", False),
+            ("exited", "healthy", "EXITED", True),
+            ("created", "healthy", "CREATED", True),
+            ("restarting", "healthy", "RESTARTING", False),
+            ("future", "healthy", "FUTURE", False),
+        ):
+            with self.subTest(phase=phase):
+                row = ["abc", "demo", "redis", phase, health, "127.0.0.1:26379->6379/tcp",
+                       str(spec["cwd"] / spec["compose"])]
+                state = dev.infra.container_state(spec, [row], False)
+                self.assertEqual((state.phase, state.health), (expected_phase, "-"))
+                self.assertEqual(not dev.infra.blocked("s", state, spec), can_start)
+
     def test_compose_actions_only_target_selected_service(self):
         from unittest.mock import patch
         spec = self.infrastructure()["redis"]

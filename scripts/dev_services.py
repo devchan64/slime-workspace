@@ -150,6 +150,29 @@ def compose(spec, action):
     return ["docker", "compose", "-p", spec["project"], "-f", spec["compose"], action, spec["container"]]
 
 
+CONTAINER_ABSENT = "ABSENT"
+CONTAINER_ERROR = "ERROR"
+CONTAINER_MULTI = "MULTI"
+CONTAINER_OTHER = "OTHER"
+CONTAINER_BUSY = "BUSY"
+CONTAINER_EXITED = "EXITED"
+CONTAINER_CREATED = "CREATED"
+CONTAINER_RUNNING = "RUNNING"
+CONTAINER_RESTARTING = "RESTARTING"
+CONTAINER_DEAD = "DEAD"
+CONTAINER_HEALTHY = "HEALTHY"
+CONTAINER_UNHEALTHY = "UNHEALTHY"
+CONTAINER_STARTING = "STARTING"
+DOCKER_RUNNING_STATE = "running"
+DOCKER_HEALTH_DISABLED = "none"
+
+# 포트 충돌이나 Compose 대상 불일치는 시작과 종료 모두 차단한다.
+AMBIGUOUS_CONTAINER_PHASES = {CONTAINER_ERROR, CONTAINER_MULTI, CONTAINER_OTHER, CONTAINER_BUSY}
+STOPPED_CONTAINER_PHASES = {CONTAINER_ABSENT, CONTAINER_EXITED, CONTAINER_CREATED}
+BATCH_CONTAINER_PHASES = STOPPED_CONTAINER_PHASES | {CONTAINER_RUNNING}
+FAILED_START_PHASES = AMBIGUOUS_CONTAINER_PHASES | {CONTAINER_EXITED, CONTAINER_DEAD}
+
+
 class Container(NamedTuple):
     identity: str
     phase: str
@@ -171,29 +194,31 @@ def docker_rows():
 
 def container_state(spec, rows, opened):
     if rows is None:
-        return Container("", "ERROR", opened, "DOCKER?")
+        return Container("", CONTAINER_ERROR, opened, "DOCKER?")
     matches = [r for r in rows if r[1:3] == [spec["project"],spec["container"]]]
     if not matches:
-        return Container("", "BUSY" if opened else "ABSENT", opened, "-")
+        return Container("", CONTAINER_BUSY if opened else CONTAINER_ABSENT, opened, "-")
     if len(matches) != 1:
-        return Container("", "MULTI", opened, "-")
+        return Container("", CONTAINER_MULTI, opened, "-")
     identity, _, _, phase, health, ports, files = matches[0]
-    if (str(spec["cwd"] / spec["compose"]) not in files.split(",") or
-            phase == "running" and f"127.0.0.1:{spec['port']}->" not in ports):
-        return Container("", "OTHER", opened, "-")
-    return Container(identity, phase.upper(), opened,
-                     health.upper() if phase == "running" and health != "none" else "-")
+    running = phase == DOCKER_RUNNING_STATE
+    matches_compose_file = str(spec["cwd"] / spec["compose"]) in files.split(",")
+    missing_running_port = running and f"127.0.0.1:{spec['port']}->" not in ports
+    if not matches_compose_file or missing_running_port:
+        return Container("", CONTAINER_OTHER, opened, "-")
+    visible_health = health.upper() if running and health != DOCKER_HEALTH_DISABLED else "-"
+    return Container(identity, phase.upper(), opened, visible_health)
 
 
 def blocked(action, state, spec):
-    if state.phase in ("ERROR","MULTI","OTHER","BUSY"):
+    if state.phase in AMBIGUOUS_CONTAINER_PHASES:
         return f"{state.phase} · Compose 대상과 포트를 확인하세요."
     if action == "s":
-        if state.opened or state.phase not in ("ABSENT","EXITED","CREATED"):
+        if state.opened or state.phase not in STOPPED_CONTAINER_PHASES:
             return "이미 실행 중이거나 포트를 사용 중입니다."
-        if state.phase == "ABSENT" and not spec.get("create"):
+        if state.phase == CONTAINER_ABSENT and not spec.get("create"):
             return "컨테이너 없음 · 해당 서비스의 초기 Setup이 필요합니다."
-    elif state.phase != "RUNNING":
+    elif state.phase != CONTAINER_RUNNING:
         return "실행 중인 컨테이너가 없습니다."
     return ""
 
@@ -234,19 +259,19 @@ def operate(name, spec, action, expected, logs, current):
     if reason:
         raise ValueError(reason)
     verb = {"s":"start", "x":"stop", "r":"restart"}[action]
-    command = spec["create"] if state.phase == "ABSENT" else compose(spec, verb)
+    command = spec["create"] if state.phase == CONTAINER_ABSENT else compose(spec, verb)
     with open_log(logs / (name + ".log"), spec) as log:
         subprocess.run(command, cwd=spec["cwd"], stdout=log, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=120, check=True)
     after = current()
-    if after.phase != ("EXITED" if action == "x" else "RUNNING"):
+    if after.phase != (CONTAINER_EXITED if action == "x" else CONTAINER_RUNNING):
         raise ValueError(f"작업 후 {after.phase} · 로그를 확인하세요.")
     return f"{after.phase} · {after.health}"
 
 
 def active(state):
     if isinstance(state, Container):
-        return state.phase in ("RUNNING", "RESTARTING")
+        return state.phase in (CONTAINER_RUNNING, CONTAINER_RESTARTING)
     return any(state)
 
 
@@ -530,7 +555,7 @@ def probe(spec, state, *, http_timeout=.35):
 
 
 def container_ready(state):
-    return state.phase == "RUNNING" and state.opened and state.health == "HEALTHY"
+    return state.phase == CONTAINER_RUNNING and state.opened and state.health == CONTAINER_HEALTHY
 
 
 def dependents(name, services):
@@ -540,9 +565,9 @@ def dependents(name, services):
 def dependency_status(state):
     if not isinstance(state, Container):
         return "실행 중" if active(state) else "OFF"
-    if state.phase == "ABSENT":
+    if state.phase == CONTAINER_ABSENT:
         return "NEW"
-    if state.phase != "RUNNING":
+    if state.phase != CONTAINER_RUNNING:
         return state.phase
     return state.health if state.opened else f"{state.health} TCP 닫힘"
 
@@ -553,14 +578,14 @@ def next_step(name, services, states):
     if isinstance(state, Container):
         if container_ready(state):
             return f"{name} HEALTHY"
-        if state.phase == "ABSENT" and not spec.get("create"):
+        if state.phase == CONTAINER_ABSENT and not spec.get("create"):
             owners = [k for k in dependents(name, services) if services[k].get("setup")]
             owner = owners[0] if owners else "연결 서비스"
             return f"{owner} Setup (u → d → y) · {name} 생성"
         if not blocked("s", state, spec):
             return f"{name} s → y → HEALTHY"
         return f"{name} {dependency_status(state)} · " + (
-            "HEALTHY 대기" if state.health == "STARTING" else "상태 확인")
+            "HEALTHY 대기" if state.health == CONTAINER_STARTING else "상태 확인")
     if not active(state) and needs_setup(spec):
         return setup_hint(name, spec)
     return f"{name} 실행 중" if active(state) else f"{name} s → y"

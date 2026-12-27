@@ -26,6 +26,11 @@ else:
     import dev_services as infra
 
 
+STATUS_REFRESH_SECONDS = 30
+SETUP_KEY = "u"
+SERVICE_SETUP_KEY = "d"
+
+
 def asset_profile():
     return dict(cwd="slime-assets", port=8791,
                 command=["./scripts/asset.sh", "dev", "start"],
@@ -580,7 +585,7 @@ def help_lines(name, spec, width):
         "  l 로그 보기    Tab 로그 전환    End 최신 로그 따라가기",
         "  PgUp/PgDn 페이지 이동    Esc 또는 q 목록 복귀",
         "  u Setup 열기    w 저장소 준비    d 선택 서비스 준비",
-        "  ↑/↓ 또는 k/j  서비스 선택    Space  즉시 갱신 (기본 2초)",
+        f"  ↑/↓ 또는 k/j  서비스 선택    Space  즉시 갱신 (기본 {STATUS_REFRESH_SECONDS}초)",
         "  ← 접기    → 펼치기    Enter 접기·펼치기 전환",
         "  s 시작    r 재시작    x 종료    y 확인    다른 키 취소",
         "  상위 행은 서비스 제어, 하위 행은 선택 PID만 종료",
@@ -923,13 +928,23 @@ def status_text(state, spec, listener=None):
     return f"\033[{code}m{value}\033[0m"
 
 
+def setup_block_reason(name, action, services, checked, health):
+    """서비스 조회가 덜 끝나도 확인 입력은 받는다. 실행 전에는 confirmed_action이 항상 재검사한다."""
+    if action == SERVICE_SETUP_KEY:
+        required = infra.action_services(name, action, services)
+        if not required.keys() <= checked.keys():
+            return ""
+    reason, _ = infra.dependency_notice(name, action, services, checked, health)
+    return reason
+
+
 def confirmed_action(services, name, action, expected, logs, target, warning):
     spec = services[name]
     related = infra.action_services(name, action, services)
     reason, current_warning = infra.dependency_notice(name, action, services, snapshot(related))
     if reason or warning != current_warning:
         raise ValueError(reason or "연결 서비스가 변경됐습니다. 다시 확인하세요.")
-    if action in ("d", "a"):
+    if action in (SERVICE_SETUP_KEY, "a"):
         return run_setup(logs, name, spec, action)
     return perform(name, spec, action, expected, logs, target)
 
@@ -1105,7 +1120,7 @@ PANEL_TITLES = {
 }
 BATCH_PANELS = {ConsolePanel.BATCH_PLAN, ConsolePanel.BATCH_PROGRESS}
 PANEL_SHORTCUTS = {
-    "u": ConsolePanel.SETUP,
+    SETUP_KEY: ConsolePanel.SETUP,
     "l": ConsolePanel.LOG,
     "i": ConsolePanel.DEPENDENCIES,
     "?": ConsolePanel.HELP,
@@ -1113,10 +1128,10 @@ PANEL_SHORTCUTS = {
 }
 
 
-def requested_console_panel(key: str, *, job_running: bool, service_checked: bool) -> ConsolePanel | None:
-    """상태 조회 중이거나 작업 진행 중이면 설정 진입만 제한한다."""
+def requested_console_panel(key: str, *, job_running: bool) -> ConsolePanel | None:
+    """조회 중에도 Setup을 열 수 있다. 다른 작업이 실행 중이면 중복 진입을 막는다."""
     panel = PANEL_SHORTCUTS.get(key)
-    if panel is ConsolePanel.SETUP and (job_running or not service_checked):
+    if panel is ConsolePanel.SETUP and job_running:
         return None
     return panel
 
@@ -1181,6 +1196,9 @@ def console(screen, services, logs, repositories=()):
         inspection = observer.submit(inspect_tree, services, updates)
         refresh = float("inf")
 
+    def refresh_paused():
+        return panel is ConsolePanel.SETUP or pending is not None
+
     def wait_for_input():
         """키 입력, 새 서비스 행, 로그 또는 작업 진행 표시 시점까지 기다린다."""
         if loading or inspection is not None:
@@ -1200,6 +1218,8 @@ def console(screen, services, logs, repositories=()):
             return -1
         if job:
             screen.timeout(200)
+        elif refresh_paused():
+            screen.timeout(-1)
         else:
             deadline = refresh
             if panel is ConsolePanel.LOG and log_refresh > time.monotonic():
@@ -1234,7 +1254,7 @@ def console(screen, services, logs, repositories=()):
                 checked = states
                 loading = False
                 updated = time.strftime("%H:%M:%S")
-                refresh = time.monotonic() + 2
+                refresh = time.monotonic() + STATUS_REFRESH_SECONDS
                 inspection = None
                 updates = None
             while updates is not None and not updates.empty():
@@ -1250,7 +1270,7 @@ def console(screen, services, logs, repositories=()):
                     health[key] = detail
                 else:
                     health.pop(key, None)
-            if inspection is None and time.monotonic() >= refresh:
+            if inspection is None and not refresh_paused() and time.monotonic() >= refresh:
                 start_inspection()
             tree = tree_rows(groups, folded)
             if selection not in tree:
@@ -1345,7 +1365,9 @@ def console(screen, services, logs, repositories=()):
                 elif key == ord("c") and cancel is not None:
                     cancel.set()
                     progress.append("중단 요청 · 진행 중인 명령 완료 후 중단")
-                elif panel is ConsolePanel.SETUP and key in (ord("f"), ord("w"), ord("d"), ord("a")) and name not in checked:
+                elif panel is ConsolePanel.SETUP and key == ord(SERVICE_SETUP_KEY) and not spec.get("setup"):
+                    message, panel, message_style = f"{name} Setup 명령 미등록", None, colors["warning"]
+                elif panel is ConsolePanel.SETUP and key in (ord("f"), ord("w"), ord("a")) and name not in checked:
                     message, panel, message_style = f"{name} 상태 조회 중", None, colors["warning"]
                 elif panel is ConsolePanel.SETUP and key == ord("f") and infra.workflow_mode(spec):
                     steps = infra.workflow_install_plan(spec)
@@ -1355,10 +1377,10 @@ def console(screen, services, logs, repositories=()):
                     else:
                         message = "설치할 항목이 없습니다. u에서 수동 준비 항목을 확인하세요."
                     panel = None
-                elif panel is ConsolePanel.SETUP and (key == ord("w") or (key == ord("d") and spec.get("setup"))
+                elif panel is ConsolePanel.SETUP and (key == ord("w") or (key == ord(SERVICE_SETUP_KEY) and spec.get("setup"))
                                           or (key == ord("a") and spec.get("auth_setup"))):
-                    if key in (ord("d"), ord("a")):
-                        reason, _ = infra.dependency_notice(name, chr(key), services, checked, health)
+                    if key != ord("w"):
+                        reason = setup_block_reason(name, chr(key), services, checked, health)
                         if reason:
                             message, panel, message_style = reason, None, colors["warning"]
                             continue
@@ -1397,7 +1419,7 @@ def console(screen, services, logs, repositories=()):
             if marked:
                 title = f" 선택 {len(marked)}  " + title
             if width >= 56:
-                title += f"    {updated}  ·  2s"
+                title += f"    {updated}  ·  {STATUS_REFRESH_SECONDS}s"
                 if width >= 74:
                     title += f"   {index + 1}/{len(tree)}행"
             if inspection and not loading:
@@ -1524,7 +1546,7 @@ def console(screen, services, logs, repositories=()):
                 prompt = " y 실행   그 외 취소"
                 if pending[3]:
                     prompt = f" {pending[3]} · y 실행"
-                elif selected:
+                elif selected and isinstance(pending[2], Process):
                     prompt = " y 종료 · 그 외 취소"
                     if spec.get("profile") == "assets":
                         prompt += " · 종료 발행 대기"
@@ -1549,7 +1571,10 @@ def console(screen, services, logs, repositories=()):
             key = wait_for_input()
             if key in (-1, curses.KEY_RESIZE):
                 continue
-            if name not in states:
+            if name not in states and not pending:
+                if key == ord(SETUP_KEY) and not job:
+                    panel, offset = ConsolePanel.SETUP, 0
+                    continue
                 if key == ord("q") and not job:
                     return
                 destination = navigation_index(key, index, len(tree), rows)
@@ -1605,7 +1630,7 @@ def console(screen, services, logs, repositories=()):
                 elif char == "g":
                     marked = {k for k in names if services[k]["group"] == spec["group"]}
                 continue
-            requested_panel = requested_console_panel(char, job_running=bool(job), service_checked=name in checked)
+            requested_panel = requested_console_panel(char, job_running=bool(job))
             if requested_panel is not None:
                 panel = requested_panel
                 offset = tab = history = log_refresh = 0

@@ -10,13 +10,12 @@ from scripts import dev_tui as dev
 class ConsoleTest(unittest.TestCase):
     def test_panel_access_depends_on_service_state_not_title(self):
         self.assertEqual(set(dev.PANEL_TITLES), set(dev.ConsolePanel))
-        for running, checked in ((True, True), (False, False), (True, False), (False, True)):
-            with self.subTest(running=running, checked=checked):
-                options = dict(job_running=running, service_checked=checked)
-                expected = dev.ConsolePanel.SETUP if checked and not running else None
-                self.assertIs(dev.requested_console_panel("u", **options), expected)
-                self.assertIs(dev.requested_console_panel("l", **options), dev.ConsolePanel.LOG)
-                self.assertIsNone(dev.requested_console_panel("q", **options))
+        for running in (True, False):
+            with self.subTest(running=running):
+                expected = None if running else dev.ConsolePanel.SETUP
+                self.assertIs(dev.requested_console_panel("u", job_running=running), expected)
+                self.assertIs(dev.requested_console_panel("l", job_running=running), dev.ConsolePanel.LOG)
+                self.assertIsNone(dev.requested_console_panel("q", job_running=running))
 
     def test_setup_status_uses_exit_code_even_when_wording_changes(self):
         self.assertEqual(dev.completed_job_message(dev.SetupResult(3, "중단")), ("error", "중단"))
@@ -296,7 +295,7 @@ class ConsoleTest(unittest.TestCase):
             if clock.monotonic() == 0 and "SETUP" in rows[3]:
                 if ">" in rows[2]:
                     return ord("j")
-                clock.monotonic.return_value = 2
+                clock.monotonic.return_value = dev.STATUS_REFRESH_SECONDS
             elif "READY" in rows[3]:
                 self.assertIn(">", rows[3])
                 self.assertIn("123", rows[3])
@@ -353,7 +352,7 @@ class ConsoleTest(unittest.TestCase):
                 release.set()
                 self.fail("정기 갱신 중 조작이 완료되지 않았습니다.")
             if not clock.monotonic() and "123" in rows[3]:
-                clock.monotonic.return_value = 2
+                clock.monotonic.return_value = dev.STATUS_REFRESH_SECONDS
             elif executed.is_set() and "시작 완료" in rows[15]:
                 release.set()
                 return ord("q")
@@ -1053,6 +1052,73 @@ with socket.socket() as sock:
             dev.console(screen, self.services, self.logs)
             run.assert_not_called()
             self.assertTrue(any("설치? [y/N]" in c.args[2] for c in screen.addnstr.call_args_list))
+
+    def test_setup_keys_during_initial_inspection_recheck_before_execution(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+        import time
+
+        self.spec["setup"] = ["example"]
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        off = {"test": (set(), set(), False)}
+        release = Event()
+        keys = iter("udy")
+        deadline = time.monotonic() + 3
+
+        def inspect(services, report):
+            release.wait(4)
+            return off, {}, {}
+
+        def read():
+            key = next(keys, None)
+            if key:
+                return ord(key)
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("조회 중 입력한 Setup이 실행되지 않았습니다.")
+            time.sleep(.002)
+            return ord("q") if release.is_set() else -1
+
+        def setup(*args):
+            release.set()
+            return dev.SetupResult(0, "완료")
+
+        screen.getch.side_effect = read
+        with (patch.object(dev, "inspect_services", side_effect=inspect),
+              patch.object(dev, "snapshot", return_value=off) as check,
+              patch.object(dev, "run_setup", side_effect=setup) as run):
+            dev.console(screen, self.services, self.logs)
+        check.assert_called_once_with(self.services)
+        run.assert_called_once_with(self.logs, "test", self.spec, "d")
+
+    def test_setup_and_confirmation_pause_periodic_refresh(self):
+        from unittest.mock import Mock, patch
+        import time
+
+        self.spec["setup"] = ["example"]
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+        keys = iter("udnq")
+
+        def read():
+            key = next(keys)
+            if key in "ud":
+                clock.monotonic.return_value += dev.STATUS_REFRESH_SECONDS
+            if key in "dn":
+                self.assertEqual(screen.timeout.call_args.args[0], -1)
+            return ord(key)
+
+        screen.getch.side_effect = read
+        states = {"test": (set(), set(), False)}
+        with (patch.object(dev, "time", clock),
+              patch.object(dev, "inspect_services", return_value=(states, {}, {})) as inspect,
+              patch.object(dev, "run_setup") as run):
+            dev.console(screen, self.services, self.logs)
+        run.assert_not_called()
+        self.assertEqual(inspect.call_count, 2)
 
     def test_setup_cancel(self):
         from unittest.mock import Mock, patch

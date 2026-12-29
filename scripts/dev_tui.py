@@ -319,7 +319,9 @@ def inspect_host(name, spec, processes_result, listeners_result):
     state = watch, owners, opened
     check = spec["healthcheck"]
     detail = None
-    if opened and (check.startswith("/") or check in (infra.GAME_LOGIN_PROBE, infra.ADAPTER_LOGIN_PROBE)):
+    if opened and watch and check == infra.REVIEW_HEALTH_PATH:
+        detail = infra.readiness(port, check, inspect_review=True)
+    elif opened and (check.startswith("/") or check in (infra.GAME_LOGIN_PROBE, infra.ADAPTER_LOGIN_PROBE)):
         detail = infra.probe(spec, state).detail
     listener = listeners_result.result().get(port) if opened else None
     return state, listener, detail
@@ -954,6 +956,30 @@ def palette():
         return plain
 
 
+def review_alarm(detail: str | None, previous: str = "") -> str:
+    """재시도 중에는 직전 경고를 유지하고 정상 게시 또는 서비스 중지 시 해제한다."""
+    if detail in (None, infra.HEALTH_READY, infra.HEALTH_SETUP):
+        return ""
+    if detail in (infra.REVIEW_RUNNING, infra.REVIEW_PENDING):
+        return previous
+    if detail == infra.REVIEW_FAILURE:
+        return "검수 빌드 실패"
+    if detail.startswith(infra.REVIEW_LABELS):
+        return f"검수 라벨 누락 {detail.removeprefix(infra.REVIEW_LABELS)}건"
+    return f"검수 상태 확인 실패 · {detail}"
+
+
+def update_review_alarm(previous: str, detail: str | None) -> str:
+    """같은 장애가 이어지는 동안 화면을 새로 그려도 한 번만 울린다."""
+    current = review_alarm(detail, previous)
+    if current and not previous:
+        try:
+            curses.beep()
+        except curses.error:
+            pass
+    return current
+
+
 def status_tone(state, spec=None):
     if isinstance(state, infra.Container):
         if state.phase in infra.STOPPED_CONTAINER_PHASES and not state.opened:
@@ -1283,6 +1309,9 @@ def console(screen, services, logs, repositories=()):
     targets, health = {}, {}
     groups = {name: () for name in names}
     refresh = float("inf")
+    review_key = next((key for key, spec in services.items()
+                       if spec.get("healthcheck") == infra.REVIEW_HEALTH_PATH), None)
+    alarm = ""
     auto_refresh, log_auto_refresh, service_seconds, log_seconds = load_refresh_settings(logs)
     save_failed = False
 
@@ -1367,6 +1396,8 @@ def console(screen, services, logs, repositories=()):
                 start_inspection()
             if inspection is not None and inspection.done():
                 states, targets, health, groups = inspection.result()
+                if review_key:
+                    alarm = update_review_alarm(alarm, health.get(review_key))
                 checked = states
                 loading = False
                 updated = time.strftime("%H:%M:%S")
@@ -1376,6 +1407,8 @@ def console(screen, services, logs, repositories=()):
             while updates is not None and not updates.empty():
                 key, state, listener, detail, members = updates.get_nowait()
                 states[key] = state
+                if key == review_key:
+                    alarm = update_review_alarm(alarm, detail)
                 checked[key] = state
                 groups[key] = members
                 if listener:
@@ -1407,6 +1440,12 @@ def console(screen, services, logs, repositories=()):
                         screen.addnstr(y, 0, visible, max(0, width - 1), style)
                     except curses.error:
                         pass
+
+            def title_line(text):
+                if alarm:
+                    line(0, f" ! {alarm} · {review_key} [l] 로그  {text}", curses.A_BOLD | colors["error"])
+                else:
+                    line(0, text, curses.A_BOLD | colors["title"])
 
             if height < 10 or width < 36:
                 line(0, "최소 36열 × 10행 필요")
@@ -1464,7 +1503,7 @@ def console(screen, services, logs, repositories=()):
                 label = log_label if panel is ConsolePanel.LOG else name
                 if panel in BATCH_PANELS:
                     label = "종료" if batch_request[1] else "시작"
-                line(0, f" {PANEL_TITLES[panel]}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}", curses.A_BOLD | colors["title"])
+                title_line(f" {PANEL_TITLES[panel]}  /  {label}   {offset + 1}–{min(offset + size, len(lines))}/{len(lines)}")
                 for y, row in enumerate(lines[offset:offset + size], 2):
                     style = 0
                     if panel in BATCH_PANELS and ("실패" in row or "차단" in row or "초과" in row):
@@ -1566,7 +1605,7 @@ def console(screen, services, logs, repositories=()):
                 title = " 조회 중 ·" + title
             if save_failed:
                 title = " 설정 저장 실패 " + title
-            line(0, title, curses.A_BOLD | colors["title"])
+            title_line(title)
             wide = width >= 56
             name_width = 19 if width >= 50 else 11
             prefix = "    GROUP   " if width >= 74 else "   "
@@ -1600,7 +1639,10 @@ def console(screen, services, logs, repositories=()):
                         status = describe(state, services[key], targets.get(port), summary=True,
                                           health=health.get(key, "-"))
                         badge = state.health if isinstance(state, infra.Container) else health.get(key, "-")
-                        tone = "warning" if key in health and health[key] != infra.HEALTH_READY else status_tone(state, services[key])
+                        if key == review_key and alarm:
+                            tone = "error"
+                        else:
+                            tone = "warning" if key in health and health[key] != infra.HEALTH_READY else status_tone(state, services[key])
                     label = service_label(key, name_width)
                     if width >= 74:
                         text = f" {mark}{arrow} {services[key]['group']:7} {label:{name_width}} {port or '-':>5}  {status}"

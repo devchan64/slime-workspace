@@ -53,6 +53,84 @@ class ConsoleTest(unittest.TestCase):
         self.services = dev.load(root)
         self.spec = self.services["test"]
 
+    def test_review_http_success_reports_build_failure_without_blocking_start(self):
+        from unittest.mock import Mock, patch
+
+        spec = dict(self.spec, healthcheck="/management/review-health")
+        process = Mock()
+        process.result.return_value = {"review": ({123}, {123})}
+        listeners = Mock()
+        listeners.result.return_value = {}
+        with patch.object(dev, "listening", return_value=True), patch.object(dev.infra, "HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            for raw, expected in (
+                (b'{"state":"failed","exitCode":1}', "FAILED"),
+                (b'{"state":"waiting"}', "WAITING"),
+                (b'{"state":"building","missingLabels":0}', "BUILDING"),
+                (b'{"state":"building","missingLabels":2}', "LABELS 2"),
+                (b'{"state":"ready","missingLabels":2}', "LABELS 2"),
+                (b'{"state":"ready","missingLabels":0}', "READY"),
+                (b'{"state":"ready","missingLabels":false}', "BAD STATUS"),
+                (b'{"state":"unknown"}', "BAD STATUS"),
+                (b'broken', "BAD STATUS"),
+            ):
+                with self.subTest(raw=raw):
+                    response.read.return_value = raw
+                    state, _, detail = dev.inspect_host("review", spec, process, listeners)
+                    self.assertEqual(detail, expected)
+                    self.assertTrue(dev.infra.probe(spec, state).ready)
+            response.status = 503
+            self.assertEqual(dev.inspect_host("review", spec, process, listeners)[2], "HTTP 503")
+            http.return_value.request.side_effect = TimeoutError
+            self.assertEqual(dev.inspect_host("review", spec, process, listeners)[2], "NO REPLY")
+
+    def test_review_alarm_stays_through_retry_until_clean_publication(self):
+        from unittest.mock import patch
+
+        with patch.object(dev.curses, "beep") as beep:
+            alarm = ""
+            for detail in ("WAITING", "BUILDING", "READY"):
+                self.assertFalse(dev.update_review_alarm(alarm, detail))
+            beep.assert_not_called()
+            for detail in ("FAILED", "FAILED", "BUILDING", "FAILED"):
+                alarm = dev.update_review_alarm(alarm, detail)
+                self.assertIn("빌드 실패", alarm)
+            beep.assert_called_once()
+            alarm = dev.update_review_alarm(alarm, "READY")
+            self.assertFalse(alarm)
+            alarm = dev.update_review_alarm(alarm, "LABELS 2")
+            self.assertIn("라벨 누락 2건", alarm)
+            self.assertIn("3건", dev.update_review_alarm(alarm, "LABELS 3"))
+            self.assertEqual(beep.call_count, 2)
+            self.assertFalse(dev.update_review_alarm(alarm, None))
+
+    def test_review_alert_visible_in_header_with_different_service_selected(self):
+        from unittest.mock import Mock, patch
+        import time
+
+        services = {"gui": self.spec, "review": dict(self.spec, port=8786, healthcheck="/management/review-health")}
+        screen = Mock()
+        screen.getmaxyx.return_value = (16, 80)
+        rows = {}
+        screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
+        deadline = time.monotonic() + 2
+
+        def read():
+            if "검수 빌드 실패" in rows.get(0, ""):
+                return ord("q")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.005)
+            return -1
+
+        screen.getch.side_effect = read
+        states = dict.fromkeys(services, ({123}, {123}, True))
+        result = states, {}, {"gui": "READY", "review": "FAILED"}, dict.fromkeys(services, ())
+        with patch.object(dev, "inspect_tree", return_value=result), patch.object(dev.curses, "beep") as beep:
+            dev.console(screen, services, self.logs)
+        self.assertIn("FAILED", rows[3])
+        beep.assert_called_once()
+
     def test_service_list_visible_before_first_inspection(self):
         from unittest.mock import Mock, patch
 

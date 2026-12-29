@@ -20,6 +20,18 @@ AUTH_PROVIDER_PROFILE = "auth-provider"
 WORKFLOW_GATEWAY = "gateway"
 WORKFLOW_GUI = "gui"
 WORKFLOW_REVIEW = "review"
+REVIEW_HEALTH_PATH = "/management/review-health"
+REVIEW_WAITING = "waiting"
+REVIEW_BUILDING = "building"
+REVIEW_FAILED = "failed"
+REVIEW_READY = "ready"
+REVIEW_FAILURE = "FAILED"
+REVIEW_LABELS = "LABELS "
+REVIEW_INVALID = "BAD STATUS"
+REVIEW_RUNNING = "BUILDING"
+REVIEW_PENDING = "WAITING"
+REVIEW_RESPONSE_LIMIT = 8192
+NO_REPLY = "NO REPLY"
 EXTERNAL_REVIEW = "--external-review"
 VITE_WATCH = "vite"
 PROCESS_PROBE = "process"
@@ -28,6 +40,7 @@ ADAPTER_LOGIN_PROBE = "adapter-login"
 GAME_LOGIN_PROBE = "game-login"
 DOCKER_PROBE = "docker"
 HEALTH_READY = "READY"
+REVIEW_RESPONSES = (HEALTH_READY, REVIEW_FAILURE, REVIEW_PENDING, REVIEW_RUNNING, REVIEW_INVALID)
 HEALTH_SETUP = "SETUP"
 
 START_SERVICE = "s"
@@ -61,7 +74,7 @@ def defaults(root):
     if (root / "slime-workflow/scripts/workflow.sh").is_file():
         for name, watch, port, health in (
             (WORKFLOW_GATEWAY, "gateway/server.py", 8771, "/management/health"),
-            (WORKFLOW_REVIEW, "review/service.py", 8786, "/management/review-health"),
+            (WORKFLOW_REVIEW, "review/service.py", 8786, REVIEW_HEALTH_PATH),
             (WORKFLOW_GUI, "gui/serve.py", 8770, "/management/gui-health"),
         ):
             services[name] = dict(
@@ -658,7 +671,13 @@ def dependency_notice(name, action, services, states, health=None):
         for dep in services[name].get("requires", []):
             # Reuse the last screen snapshot. Confirmed actions always recheck live.
             if health is not None and dep in health and health[dep] != HEALTH_SETUP:
-                result = Probe(health[dep] == HEALTH_READY, health[dep])
+                if services[dep].get("healthcheck") == REVIEW_HEALTH_PATH:
+                    # 검수 경고가 다른 서비스의 시작 가능 여부를 바꾸지 않는다.
+                    detail = health[dep]
+                    responded = detail in REVIEW_RESPONSES or detail.startswith(REVIEW_LABELS)
+                    result = Probe(responded, detail)
+                else:
+                    result = Probe(health[dep] == HEALTH_READY, health[dep])
             else:
                 result = probe(services[dep], states[dep])
             if not result.ready:
@@ -682,13 +701,39 @@ def dependency_notice(name, action, services, states, health=None):
     return "", ""
 
 
-def readiness(port, path="/readyz", *, timeout=.35):
+def review_detail(data: dict) -> str:
+    """검수 서비스의 HTTP 가용성과 마지막 빌드 결과를 구분한다."""
+    if not isinstance(data, dict):
+        return REVIEW_INVALID
+    state = data.get("state")
+    if state == REVIEW_FAILED:
+        return REVIEW_FAILURE
+    if state == REVIEW_WAITING:
+        return REVIEW_PENDING
+    if state not in (REVIEW_READY, REVIEW_BUILDING):
+        return REVIEW_INVALID
+    missing = data.get("missingLabels")
+    if type(missing) is not int or missing < 0:
+        return REVIEW_INVALID
+    if missing:
+        return f"{REVIEW_LABELS}{missing}"
+    return HEALTH_READY if state == REVIEW_READY else REVIEW_RUNNING
+
+
+def readiness(port, path="/readyz", *, timeout=.35, inspect_review=False):
     conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request("GET", path)
         with conn.getresponse() as response:
-            return HEALTH_READY if response.status == 200 else f"HTTP {response.status}"
+            if response.status != 200:
+                return f"HTTP {response.status}"
+            if not inspect_review:
+                return HEALTH_READY
+            try:
+                return review_detail(json.loads(response.read(REVIEW_RESPONSE_LIMIT)))
+            except (ValueError, RecursionError):
+                return REVIEW_INVALID
     except (OSError, HTTPException):
-        return "NO REPLY"
+        return NO_REPLY
     finally:
         conn.close()

@@ -22,7 +22,7 @@ case $action in
 사용법  ./slime.sh [명령]  (영문 대소문자 구분 없음)
   doctor [sample|game]  설치 준비 확인 (기본 sample)
   tui         개발 서비스 관리 화면 (기본)
-  tui --review-api   로컬 인증 API 시작·재시작 시 코드 자동 리로드 끄기
+  tui --review-api   API 자동 리로드 끄기, 첫 기동 시 API·worker 맵 고정 (새 TUI에서 갱신)
   dev-commands  현재 설정의 서비스별 준비·시작 명령 조회 (실행 없음)
   dev-status  개발 서비스 상태 조회
   status      저장소 상태 조회

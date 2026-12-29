@@ -1667,3 +1667,24 @@ class ReviewApiModeTest(unittest.TestCase):
         self.assertEqual(services["worker"]["command"][-1], "worker")
         with self.assertRaises(dev.ServiceConfigError):
             dev.configure_review_api({"worker": services["worker"]}, "--review-api")
+
+    def test_review_session_retries_failed_copy_then_pins_one_directory(self):
+        from unittest.mock import patch
+        services = {"api": {"command": dev.LOCAL_API_LAUNCHER},
+                    "worker": {"command": [*dev.infra.GAME, "worker"]}}
+        dev.configure_review_api(services, "--review-api")
+        session = services["worker"][dev.REVIEW_MAP_SESSION]
+        self.assertIs(session, services["api"][dev.REVIEW_MAP_SESSION])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(dev.subprocess, "run") as run:
+            root = Path(tmp).resolve()
+            directory = root / dev.REVIEW_CACHE / ("a" * 64)
+            run.return_value.returncode = 1
+            run.return_value.stderr = "hash mismatch"
+            run.return_value.stdout = ""
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                session.prepare(root, root)
+            run.return_value.returncode = 0
+            run.return_value.stdout = str(directory)
+            for _ in services:
+                self.assertEqual(session.prepare(root, root), directory)
+            self.assertEqual(run.call_count, 2)

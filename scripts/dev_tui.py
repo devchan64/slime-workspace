@@ -15,7 +15,7 @@ import time
 import unicodedata
 from enum import Enum, auto
 from itertools import chain
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 
@@ -135,13 +135,54 @@ def configure_workflow_ports(services):
 LOCAL_API_LAUNCHER = ("bash", "../slime-security/local_cognito/run.sh", "api")
 
 
+REVIEW_MAP_ENV = "SLIME_REVIEW_MAP_SNAPSHOT"
+REVIEW_MAP_SESSION = "review_map_session"
+REVIEW_CACHE = "review-maps"
+REVIEW_MODULE = "app.review_maps"
+SERVER_PYTHON = ".venv/bin/python"
+MAP_ROOT_ENV = "SLIME_MAP_ASSET_ROOT"
+
+
+class ReviewMaps:
+    """한 TUI에서 처음 시작하는 서비스가 API와 worker의 맵을 함께 고정한다."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.directory = None
+
+    def prepare(self, server: Path, logs: Path) -> Path:
+        with self.lock:
+            if self.directory is None:
+                cache = (logs / REVIEW_CACHE).resolve()
+                env = os.environ.copy()
+                env.pop(REVIEW_MAP_ENV, None)
+                env.pop(MAP_ROOT_ENV, None)
+                result = subprocess.run(
+                    [server / SERVER_PYTHON, "-m", REVIEW_MODULE, cache],
+                    cwd=server, env=env, capture_output=True, text=True, timeout=120,
+                )
+                directory = Path(result.stdout.strip())
+                if (result.returncode or directory.parent != cache
+                        or not re.fullmatch(r"[0-9a-f]{64}", directory.name)):
+                    raise ValueError("검수 맵 준비 실패 " + result.stderr.strip()[-240:])
+                self.directory = directory
+            return self.directory
+
+
 def configure_review_api(services, review_api_option):
-    """검수용 TUI에서 시작할 로컬 인증 API에만 감시 중단 옵션을 전달한다."""
+    """코드 감시는 API만 끄고 맵 검수본은 worker와 공유한다."""
+    session = ReviewMaps()
+    found = False
     for spec in services.values():
-        if tuple(spec.get("command", ())) == LOCAL_API_LAUNCHER:
-            spec["command"] = [*LOCAL_API_LAUNCHER, review_api_option]
-            return
-    raise ServiceConfigError("검수 모드는 로컬 인증 API 실행기가 필요합니다.")
+        command = tuple(spec.get("command", ()))
+        if command == LOCAL_API_LAUNCHER:
+            spec["command"] = [*command, review_api_option]
+            found = True
+        elif command != (*infra.GAME, "worker"):
+            continue
+        spec[REVIEW_MAP_SESSION] = session
+    if not found:
+        raise ServiceConfigError("검수 모드는 로컬 인증 API 실행기가 필요합니다.")
 
 
 def load(root):
@@ -573,6 +614,12 @@ def perform(name, spec, action, expected, logs, target=None):
         raise ValueError("상태 변경됨. 다시 선택하세요")
     if action == STOP_KEY and not owners and opened:
         return stop_external(spec, target)
+    env = dict(os.environ, SLIME_DEV_TUI=spec["tag"])
+    env.pop(REVIEW_MAP_ENV, None)
+    if action in (START_KEY, RESTART_KEY) and REVIEW_MAP_SESSION in spec:
+        env[REVIEW_MAP_ENV] = str(spec[REVIEW_MAP_SESSION].prepare(spec["cwd"], logs))
+        if current() != expected:
+            raise ValueError("맵 준비 중 상태 변경됨. 다시 선택하세요")
     with infra.open_log(logs / (name + ".log"), spec) as log:
         io = dict(cwd=spec["cwd"], stdin=subprocess.DEVNULL, stdout=log,
                   stderr=subprocess.STDOUT, start_new_session=True)
@@ -607,7 +654,7 @@ def perform(name, spec, action, expected, logs, target=None):
         watch, owners, opened = current()
         if watch or owners or opened:
             raise ValueError("이미 실행 중이거나 포트 사용 중")
-        child = subprocess.Popen(spec["command"], env=dict(os.environ, SLIME_DEV_TUI=spec["tag"]), **io)
+        child = subprocess.Popen(spec["command"], env=env, **io)
         Thread(target=child.wait, daemon=True).start()
         spec["pidfile"].write_text(str(child.pid))
         time.sleep(.4)

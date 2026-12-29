@@ -118,12 +118,13 @@ command -v logrotate && command -v flock
 |---|---|
 | 공통 | 실행 스크립트와 관리 Python의 실행 권한 |
 | gateway | Agent Hub용 Hermes MCP Python |
-| gui | 관리 UI Python, Node.js와 npm, 필드·전투 렌더러 파일, 프론트엔드 원본 |
+| gui | 관리 UI Python, Node.js와 npm, 필드·전투 렌더러 파일 |
+| review | 관리 UI Python, Node.js와 npm, 프런트엔드 원본 |
 | 최초 검수 빌드 | 프론트엔드 Vite, logrotate, flock |
 
 프론트엔드 경로는 `--frontend-repo`, `FRONTEND_REPOSITORY_PATH`, 인접한 `slime-frontend` 순으로 선택합니다. 상대 경로는 `slime-workflow` 기준입니다. `--ui-bundle`로 검수 번들을 제공하면 원본은 확인하고 검수 빌드 도구 검사는 생략합니다.
 
-GUI 의존성과 번들은 감시기도 자동 설치·빌드할 수 있어 시작을 차단하지 않습니다. 검수 캐시 기록이 있으면 Vite·logrotate·flock 누락도 시작을 차단하지 않습니다. `f`를 누르면 이 경우에도 누락된 GUI 의존성·번들과 Vite를 설치합니다. 캐시 재사용 여부는 GUI가 소스와 대조해 결정하므로 다시 빌드할 때는 세 항목이 필요합니다. 파일 검사로 패키지 정상 동작이나 렌더러 해시까지 보장하지는 않습니다.
+GUI 의존성과 번들은 감시기도 자동 설치·빌드할 수 있어 시작을 차단하지 않습니다. 검수 캐시 기록이 있으면 Vite·logrotate·flock 누락도 시작을 차단하지 않습니다. `f`를 누르면 이 경우에도 누락된 GUI 의존성·번들과 Vite를 설치합니다. 캐시 재사용 여부는 검수 서비스가 소스와 대조해 결정하므로 다시 빌드할 때는 세 항목이 필요합니다. 파일 검사로 패키지 정상 동작이나 렌더러 해시까지 보장하지는 않습니다.
 
 필수 항목이 빠지면 개별 시작·재시작과 일괄 시작 계획을 차단합니다. 이미 실행 중인 서비스는 일괄 시작 시 그대로 유지하고 준비 상태만 확인합니다. 종료는 설치 검사로 차단하지 않습니다.
 
@@ -174,15 +175,17 @@ cd ..
 
 `doctor` 결과에서 `management_python`, `management_ui_python`, `frontend_source`, `hermes_mcp`가 모두 `present`인지 확인하세요. 이미지 생성 패키지나 모델의 누락은 관리 화면 기동을 막지 않습니다. Docker에 연결하지 않은 환경에서 DB 행에 `DOCKER?`가 표시되어도 워크플로만 실행할 수 있습니다.
 
-1. 목록에 `gateway`와 `gui`가 보이는지 확인하세요. 없다면 `slime-workflow/scripts/workflow.sh`가 있는지, `dev.local.yaml`이 기본 목록을 교체했는지 확인하세요. PostgreSQL 최소 설정은 게임 서비스 4개만 표시합니다.
+1. 목록에 `gateway`, `gui`, `review`가 보이는지 확인하세요. 없다면 `slime-workflow/scripts/workflow.sh`가 있는지, `dev.local.yaml`이 기본 목록을 교체했는지 확인하세요. PostgreSQL 최소 설정은 게임 서비스 4개만 표시합니다.
 2. 공개 기본 목록에서 `c`로 선택을 해제하고 `gui` 행에서 `m → s`를 누르세요. `gateway → gui` 순서를 확인하고 `y`로 시작합니다. 개별 시작은 선택을 해제한 뒤 gateway에서 `s → y`를 누르고 준비된 뒤 gui에서 반복합니다.
-3. 두 서비스가 모두 `READY`가 될 때까지 기다리세요. 첫 빌드 중에는 포트가 열려도 `NO REPLY`가 표시될 수 있습니다. GUI는 검수 번들을 빌드한 뒤 에셋을 준비하므로 몇 분이 걸릴 수 있습니다. `l`에서 `frontend-review/heartbeat`의 처리 수가 증가하면 계속 기다리세요. 일괄 시작 시 GUI 준비 대기는 최대 600초입니다. 시간 초과 시 중복 실행하지 말고 `l`로 GUI 로그와 `slime-frontend/.local/logs/build_ui_review-*.log`를 확인하세요.
+3. 게이트웨이와 GUI가 모두 `READY`인지 확인하세요. GUI는 검수 서비스의 준비를 기다리지 않습니다. 시간 초과 시 `l`로 GUI 로그를 확인하세요.
 
 기동 후에는 아래 [준비 상태 확인](#준비-상태-확인) 명령으로 관리 화면 응답을 확인하세요. 종료할 때는 Esc로 목록에 돌아와 `gui` 행에서 `g → x`를 누르고 `gui → gateway` 두 서비스만 표시되는지 확인한 뒤 `y`를 누르세요. `q`는 TUI만 닫습니다. 다음에는 새 셸에서 위 PATH와 두 명령을 확인하고 루트에서 `./slime.sh`를 열어 1~3번을 반복하세요.
 
+검수 빌드는 `review` 행에서 독립적으로 시작·중지합니다. [검수 모니터](http://127.0.0.1:8770/management/frame/review-monitor/)에서 진행 상황과 마지막 성공 시각을 확인하세요. GUI는 첫 발행 전에도 기본 관리 도구를 제공하며 검수 실패 시 이전 발행본을 유지합니다.
+
 ### 기존 로컬 설정에 워크플로 추가 (선택)
 
-`dev.local.yaml`이 없으면 워크플로 실행기가 있는 경우 두 서비스가 자동 등록됩니다. 이 경우 아래 YAML을 만들 필요가 없습니다.
+`dev.local.yaml`이 없으면 워크플로 실행기가 있는 경우 세 서비스가 자동 등록됩니다. 이 경우 아래 YAML을 만들 필요가 없습니다.
 
 파일이 있으면 기본 목록 전체를 대체합니다. 기존 `services:` 아래에 빠진 항목만 병합하세요. 아래 예시만 저장하면 게임과 에셋 서비스가 목록에서 사라집니다. 이미 등록한 서비스의 `requires`와 `after`는 유지하고 GUI의 `requires`에 `gateway`를 포함하세요. `after`는 함께 선택한 서비스의 순서만 지정합니다.
 
@@ -196,10 +199,18 @@ services:
     watch: gateway/server.py
     flags: [--watch]
     healthcheck: /management/health
+  review:
+    cwd: slime-workflow
+    port: 8786
+    command: [./scripts/workflow.sh, review, --watch]
+    setup: [./scripts/workflow.sh, setup, --scope, management]
+    watch: review/service.py
+    flags: [--watch]
+    healthcheck: /management/review-health
   gui:
     cwd: slime-workflow
     port: 8770
-    command: [./scripts/workflow.sh, gui, --watch]
+    command: [./scripts/workflow.sh, gui, --watch, --external-review]
     setup: [./scripts/workflow.sh, setup, --scope, management]
     watch: gui/serve.py
     flags: [--watch]
@@ -208,7 +219,7 @@ services:
     timeout: 600
 ```
 
-저장한 뒤 루트에서 `./slime.sh dev-commands`로 두 실행 명령과 기존 서비스가 모두 표시되는지 확인하세요. 설정을 다시 읽으려면 TUI를 닫고 다시 여세요.
+저장한 뒤 루트에서 `./slime.sh dev-commands`로 세 실행 명령과 기존 서비스가 모두 표시되는지 확인하세요. 설정을 다시 읽으려면 TUI를 닫고 다시 여세요.
 
 ### 포트 변경 (선택)
 
@@ -423,6 +434,7 @@ tail -f .dev-tui/frontend.log
 | asset-db | 25432 | 선택형 에셋 PostgreSQL |
 | assets | 8791 | 선택형 에셋 API |
 | gateway | 8771 | 관리 명령 게이트웨이 |
+| review | 8786 | 검수 빌드와 상태 조회 |
 | gui | 8770 | 관리 화면과 맵 편집기 |
 
 실제 목록은 `./slime.sh dev-commands`에서 확인합니다. `DOC`는 Docker가 관리하는 서비스입니다. 선택 표시 없이 `s`를 누르면 현재 서비스만 시작합니다. `m`, `g`, `a`로 선택한 뒤 `s`를 누르면 필수 의존성을 계획에 포함합니다.
@@ -510,6 +522,7 @@ i와 Setup 화면에 준비 조건과 대기 제한 시간을 표시합니다. t
 |---|---|---|
 | Compose 인프라 | docker | RUNNING, TCP 연결, HEALTHY |
 | 게임 worker | process | 동일 감시 PID 집합을 두 번 연속 확인 |
+| review | /management/review-health | HTTP 200은 감시 프로세스의 응답이며 빌드 결과는 state로 확인 |
 | gateway | /management/health | 감시 프로세스, TCP 연결, HTTP 200 |
 | gui | /management/gui-health | 감시 프로세스, TCP 연결, HTTP 200 |
 | 게임 API | /readyz | 감시 프로세스, TCP 연결, HTTP 200 |

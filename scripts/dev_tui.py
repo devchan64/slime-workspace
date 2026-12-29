@@ -90,6 +90,10 @@ def configure_workflow_ports(services):
         if mode in managed:
             raise ServiceConfigError(f"워크플로 {mode} 중복 등록")
         managed[mode] = spec
+        if mode == infra.WORKFLOW_REVIEW:
+            if spec["port"] != 8786:
+                raise ServiceConfigError("review.port는 8786만 허용합니다.")
+            continue
         variable = "MANAGEMENT_GATEWAY_PORT" if mode == infra.WORKFLOW_GATEWAY else "REVIEW_SERVER_PORT"
         port = management_port(os.getenv(variable) or spec["port"], variable + " 또는 " + name + ".port")
         if mode == infra.WORKFLOW_GUI and (port != 8770 or spec["port"] != 8770):
@@ -171,7 +175,7 @@ def load(root):
         if "container" in spec:
             spec.update(group="INFRA", command=spec.get("create") or infra.compose(spec, "start"),
                         watch=spec["container"])
-        spec.setdefault("group", {"frontend":"CLIENT",infra.WORKFLOW_GATEWAY:"TOOL",infra.WORKFLOW_GUI:"TOOL"}.get(name,"SERVER"))
+        spec.setdefault("group", {"frontend":"CLIENT",infra.WORKFLOW_GATEWAY:"TOOL",infra.WORKFLOW_GUI:"TOOL",infra.WORKFLOW_REVIEW:"TOOL"}.get(name,"SERVER"))
         for key in (COMMAND_FIELD, FLAGS_FIELD, "restart", "setup", "auth_setup", "create"):
             if key not in spec and key != COMMAND_FIELD:
                 continue
@@ -688,6 +692,7 @@ SERVICE_ROLES = {
     "content": "콘텐츠 편집·발행",
     infra.WORKFLOW_GATEWAY: "관리 명령 게이트웨이",
     infra.WORKFLOW_GUI: "워크플로 화면·맵 편집기",
+    infra.WORKFLOW_REVIEW: "검수 빌드·진행 상태",
     "frontend": "게임 클라이언트",
 }
 

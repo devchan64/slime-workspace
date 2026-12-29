@@ -19,6 +19,8 @@ GAME_WORKER_PROFILE = "game-worker"
 AUTH_PROVIDER_PROFILE = "auth-provider"
 WORKFLOW_GATEWAY = "gateway"
 WORKFLOW_GUI = "gui"
+WORKFLOW_REVIEW = "review"
+EXTERNAL_REVIEW = "--external-review"
 VITE_WATCH = "vite"
 PROCESS_PROBE = "process"
 TCP_PROBE = "tcp"
@@ -59,6 +61,7 @@ def defaults(root):
     if (root / "slime-workflow/scripts/workflow.sh").is_file():
         for name, watch, port, health in (
             (WORKFLOW_GATEWAY, "gateway/server.py", 8771, "/management/health"),
+            (WORKFLOW_REVIEW, "review/service.py", 8786, "/management/review-health"),
             (WORKFLOW_GUI, "gui/serve.py", 8770, "/management/gui-health"),
         ):
             services[name] = dict(
@@ -66,7 +69,7 @@ def defaults(root):
                 setup=["./scripts/workflow.sh", "setup", "--scope", "management"],
                 command=["./scripts/workflow.sh", name, "--watch"], healthcheck=health,
             )
-        # First startup also builds the frontend review bundle under the watcher.
+        services[WORKFLOW_GUI]["command"].append(EXTERNAL_REVIEW)
         services[WORKFLOW_GUI].update(requires=[WORKFLOW_GATEWAY], timeout=600)
     services["frontend"] = dict(cwd="slime-frontend", command=["npm", "run", "dev", "--", "--mode", "community"],
                                 setup=["npm", "ci"], watch=VITE_WATCH, port=8080)
@@ -307,7 +310,7 @@ class SetupIssue(NamedTuple):
 def workflow_mode(spec):
     command = spec.get("command", [])
     if (len(command) >= 2 and command[0] in ("./scripts/workflow.sh", "scripts/workflow.sh")
-            and command[1] in (WORKFLOW_GATEWAY, WORKFLOW_GUI)):
+            and command[1] in (WORKFLOW_GATEWAY, WORKFLOW_GUI, WORKFLOW_REVIEW)):
         return command[1]
 
 
@@ -359,6 +362,7 @@ def workflow_setup_issues(spec):
         for tool in ("node", "npm"):
             if not shutil.which(tool):
                 yield SetupIssue(tool, "Node.js 22와 npm 설치 및 PATH 확인")
+    if mode == WORKFLOW_GUI and "--watch" in command:
         for label, folder, files in (
             ("필드", "map/vendor/field-renderer", ("field-renderer.mjs", "town-renderer.mjs",
                                                 "phaser.mjs", "game-render-profile.mjs")),
@@ -372,6 +376,8 @@ def workflow_setup_issues(spec):
             yield SetupIssue("GUI 번들", "감시기가 npm run build 자동 실행", False, install="build")
 
     options = {arg.split("=", 1)[0] for arg in command[2:]}
+    if mode == WORKFLOW_GUI and EXTERNAL_REVIEW in options:
+        return
     if options.intersection(("--root", "--walking")):
         return
     frontend = workflow_frontend(root, command)

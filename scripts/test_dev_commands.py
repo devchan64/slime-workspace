@@ -247,26 +247,29 @@ class DevCommandsTest(unittest.TestCase):
                 tui.batch_plan(specs, states, "gui")
             for file in ("battle-renderer.mjs", "manifest.yaml"):
                 install("gui/ui/battle/vendor/battle-renderer/" + file)
+            self.assertFalse(dev_services.needs_setup(specs["gui"]))
+            self.assertEqual(dev_services.batch_steps(specs, "review"), (("review",),))
+            self.assertEqual(specs["review"]["healthcheck"], "/management/review-health")
             install("../slime-frontend/package.json")
             with self.assertRaisesRegex(ValueError, "npm ci"):
-                tui.batch_plan(specs, states, "gui")
+                tui.batch_plan(specs, states, "review")
             install("../slime-frontend/node_modules/vite/package.json")
             details = list(tui.setup_lines(self.root, [], "gui", specs["gui"]))
             self.assertIn("자동 실행", " ".join(details))
             self.assertEqual(len(tui.batch_plan(specs, states, "gui")), 2)
             for args in (["--frontend-repo", "../custom"], ["--frontend-repo=../custom"]):
-                gui = dict(specs["gui"], command=specs["gui"]["command"] + args)
+                gui = dict(specs["gui"], command=[arg for arg in specs["gui"]["command"] if arg != "--external-review"] + args)
                 self.assertIn("프론트엔드 원본", dev_services.setup_hint("gui", gui))
             install("../custom/package.json")
             self.assertIn("Vite", dev_services.setup_hint("gui", gui))
             gui["command"].extend(["--ui-bundle", "bundle"])
             self.assertFalse(dev_services.needs_setup(gui))
             with patch.dict("os.environ", FRONTEND_REPOSITORY_PATH="../missing"):
-                self.assertTrue(dev_services.needs_setup(specs["gui"]))
+                self.assertTrue(dev_services.needs_setup(specs["review"]))
                 self.assertFalse(dev_services.needs_setup(gui))
             with patch.object(shutil, "which", side_effect=lambda tool: None if tool == "flock" else "/bin/tool"):
                 with self.assertRaisesRegex(ValueError, "flock"):
-                    tui.batch_plan(specs, states, "gui")
+                    tui.batch_plan(specs, states, "review")
                 install(".tmp/ui-review/latest.json")
                 self.assertFalse(dev_services.needs_setup(specs["gui"]))
             mcp.chmod(0o644)
@@ -307,7 +310,7 @@ class DevCommandsTest(unittest.TestCase):
             defaults = load(self.root)
             self.config.write_text(blocks[0])
             local = load(self.root)
-        self.assertEqual(local, {name: defaults[name] for name in ("gateway", "gui")})
+        self.assertEqual(local, {name: defaults[name] for name in ("gateway", "gui", "review")})
 
     def test_onboarding_examples(self):
         import re

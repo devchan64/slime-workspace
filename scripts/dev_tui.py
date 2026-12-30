@@ -770,6 +770,8 @@ def service_label(key, width):
     return label if len(label) <= width else key[:width]
 
 
+MONITOR_GROUPS = ("INFRA", "SERVER", "CLIENT", "SOCIAL", "TOOL")
+# 같은 그룹에서는 역할 등록 순서로 표시한다.
 SERVICE_ROLES = {
     "game-db": "게임 저장 DB",
     "postgres": "콘텐츠 편집 DB",
@@ -787,6 +789,18 @@ SERVICE_ROLES = {
     "frontend": "게임 클라이언트",
     infra.COMMUNITY: "커뮤니티 웹·API",
 }
+
+
+def monitor_names(services):
+    """기동 계획의 입력 순서는 보존하고 화면에서만 정렬한다."""
+    groups = {group: i for i, group in enumerate(MONITOR_GROUPS)}
+    roles = {name: i for i, name in enumerate(SERVICE_ROLES)}
+
+    def display_order(name):
+        group = services[name]["group"]
+        return groups.get(group, len(groups)), group, roles.get(name, len(roles))
+
+    return sorted(services, key=display_order)
 
 
 def service_footer(width, all_marked, busy):
@@ -1377,7 +1391,7 @@ def console(screen, services, logs, repositories=()):
         curses.curs_set(0)
     except curses.error:
         pass
-    names = list(services)
+    names = monitor_names(services)
     folded = set(names)
     stages = infra.startup_stages(services)
     marked = set()
@@ -1533,7 +1547,7 @@ def console(screen, services, logs, repositories=()):
                     health.pop(key, None)
             if auto_refresh and inspection is None and not refresh_paused() and time.monotonic() >= refresh:
                 start_inspection()
-            tree = tree_rows(groups, folded)
+            tree = tree_rows({key: groups[key] for key in names}, folded)
             if selection not in tree:
                 selection = (selection[0], None)
                 if pending:
@@ -2003,7 +2017,8 @@ def main(root, status, repositories, *, review_api_option=None):
         if status:
             print("GROUP   SERVICE      PORT  MODE   TCP   OWN  PID (* 수신) / HEALTH")
             states, targets, health = inspect_services(services)
-            for name, state in states.items():
+            for name in monitor_names(services):
+                state = states[name]
                 spec = services[name]
                 port = spec["port"]
                 listener = targets.get(port)

@@ -33,6 +33,19 @@ class ConsoleTest(unittest.TestCase):
         self.assertNotIn("auth", public)
 
 
+    def test_monitor_order_does_not_reorder_startup_input(self):
+        services = {
+            "community": {"group": "SOCIAL"}, "gui": {"group": "TOOL"},
+            "frontend": {"group": "CLIENT"}, "api": {"group": "SERVER"},
+            "game-db": {"group": "INFRA"}, "auth": {"group": "SERVER"},
+            "extra": {"group": "LOCAL"},
+        }
+        original = list(services)
+        expected = ["game-db", "auth", "api", "frontend", "community", "gui", "extra"]
+        self.assertEqual(dev.monitor_names(services), expected)
+        self.assertEqual(dev.monitor_names(dict(reversed(services.items()))), expected)
+        self.assertEqual(list(services), original)
+
     def test_monitor_pages_preserve_selection_and_cover_every_row(self):
         for height in (10, 12, 16, 25, 60):
             for count in (1, 3, 7, 14, 40):
@@ -364,7 +377,8 @@ class ConsoleTest(unittest.TestCase):
         screen.getmaxyx.return_value = (18, 100)
         rows = {}
         screen.addnstr.side_effect = lambda y, x, text, *args: rows.update({y: text})
-        keys = iter("iqsy")
+        target = dev.monitor_names(services).index("test")
+        keys = iter("j" * target + "iqsy")
         deadline = time.monotonic() + 3
 
         def docker_rows():
@@ -384,7 +398,7 @@ class ConsoleTest(unittest.TestCase):
             if executed.is_set() and "시작 완료" in rows[15]:
                 release.set()
                 return ord("q")
-            if "OFF" in rows[2] or "의존성" in rows[0]:
+            if "OFF" in rows[2 + target] or "의존성" in rows[0]:
                 key = next(keys, None)
                 if key == "y":
                     self.assertIn("test 시작?", rows[15])
@@ -1154,7 +1168,8 @@ with socket.socket() as sock:
         for width in (36, 55, 74):
             screen = Mock()
             screen.getmaxyx.return_value = (25, width)
-            screen.getch.side_effect = map(ord, "jiqudq")
+            target = dev.monitor_names(specs).index("api")
+            screen.getch.side_effect = map(ord, "j" * target + "iqudq")
             with patch.object(dev, "inspect_services", return_value=(states, {}, {})), \
                  patch.object(dev, "run_setup") as setup:
                 dev.console(screen, specs, self.logs)

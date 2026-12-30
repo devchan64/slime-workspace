@@ -1025,7 +1025,18 @@ with socket.socket() as sock:
             conn.request.assert_called_with("GET", "/readyz")
             self.assertEqual(conn.close.call_count, 3)
             conn.request.side_effect = None
-            dev.infra.probe(dict(self.spec, healthcheck="/management/health"), state["api"])
+            response.length = 2
+            response.read.return_value = b"{}"
+            gateway = dict(self.spec, healthcheck="/management/health")
+            self.assertEqual(dev.infra.probe(gateway, state["api"]).detail, "READY")
+            response.read.assert_called_once_with(2)
+            response.read.return_value = b"{"
+            self.assertEqual(dev.infra.probe(gateway, state["api"]).detail, dev.infra.NO_REPLY)
+            response.read.side_effect = TimeoutError()
+            self.assertEqual(dev.infra.probe(gateway, state["api"]).detail, dev.infra.NO_REPLY)
+            response.length = dev.infra.GATEWAY_HEALTH_LIMIT + 1
+            self.assertEqual(dev.infra.probe(gateway, state["api"]).detail, dev.infra.NO_REPLY)
+            self.assertEqual(response.read.call_count, 3)
             conn.request.assert_called_with("GET", "/management/health")
 
     def test_wait_for_healthy_and_worker_stability(self):

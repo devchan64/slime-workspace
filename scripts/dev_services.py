@@ -26,6 +26,8 @@ COMMUNITY_LEGACY_ENTRY = "backend.app:create_app"
 COMMUNITY_ENTRY = "operations.development:create_app"
 COMMUNITY_PORT = 18082
 WORKFLOW_GATEWAY = "gateway"
+GATEWAY_HEALTH_PATH = "/management/health"
+GATEWAY_HEALTH_LIMIT = 8192
 WORKFLOW_GUI = "gui"
 WORKFLOW_REVIEW = "review"
 REVIEW_HEALTH_PATH = "/management/review-health"
@@ -89,7 +91,7 @@ def defaults(root):
         services.update({"asset-db":{"profile":"asset-db"}, "assets":{"profile":ASSET_PROFILE, "requires":["asset-db"]}})
     if (root / "slime-workflow/scripts/workflow.sh").is_file():
         for name, watch, port, health in (
-            (WORKFLOW_GATEWAY, "gateway/server.py", 8771, "/management/health"),
+            (WORKFLOW_GATEWAY, "gateway/server.py", 8771, GATEWAY_HEALTH_PATH),
             (WORKFLOW_REVIEW, "review/service.py", 8786, REVIEW_HEALTH_PATH),
             (WORKFLOW_GUI, "gui/serve.py", 8770, "/management/gui-health"),
         ):
@@ -759,6 +761,13 @@ def readiness(port, path="/readyz", *, timeout=.35, inspect_review=False):
         with conn.getresponse() as response:
             if response.status != 200:
                 return f"HTTP {response.status}"
+            if path == GATEWAY_HEALTH_PATH:
+                # 헤더 수신 직후 닫으면 게이트웨이가 본문을 전송하는 중 연결이 끊긴다.
+                size = response.length
+                if size is None or not 0 < size <= GATEWAY_HEALTH_LIMIT:
+                    return NO_REPLY
+                if len(response.read(size)) != size:
+                    return NO_REPLY
             if not inspect_review:
                 return HEALTH_READY
             try:

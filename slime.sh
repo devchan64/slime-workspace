@@ -21,7 +21,7 @@ case $action in
         cat <<'HELP'
 사용법  ./slime.sh [명령]  (영문 대소문자 구분 없음)
   doctor [sample|game]  설치 준비 확인 (기본 sample)
-  tui         개발 서비스 관리 화면 (기본)
+  tui         개발 서비스 관리 화면 (기본) · PgUp/PgDn 또는 p/n 페이지 이동
   tui --review-api   API 자동 리로드 끄기, 첫 기동 시 API·worker 맵 고정 (새 TUI에서 갱신)
   dev-commands  현재 설정의 서비스별 준비·시작 명령 조회 (실행 없음)
   dev-status  개발 서비스 상태 조회

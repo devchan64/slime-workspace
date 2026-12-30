@@ -14,6 +14,7 @@
 | slime-engine | 게임과 개발 도구가 공유하는 공개 게임 엔진 라이브러리 |
 | slime-security | 공식 서버 전용 추가 보안 라이브러리. 공개 게임의 설치·빌드·실행에 요구하지 않는다. |
 | slime-sponsor-server | 독립 배포하는 비공개 스폰서 서비스 서버. sdk/에서 후원 SDK 원본과 공식 클라이언트 결합 검사를 관리한다. 공개 게임 서버의 설치·빌드·실행에 요구하지 않는다. |
+| slime-community | 공식 웹게임의 비공개 커뮤니티 서비스. frontend/와 backend/를 함께 관리하고 contracts/에서 API 값을 공유한다. 공개 게임의 설치·빌드·실행에 요구하지 않는다. |
 | slime-lore | 세계관·가람편 장면 원고·이야기와 검수 기록의 비공개 원본. |
 | slime-system-docs | 비공개 시스템 명세·SYS 등록부·수식 원장 원본. system/과 ssot/에서 관리한다. |
 

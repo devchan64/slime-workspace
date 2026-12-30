@@ -17,6 +17,10 @@ ASSET_PROFILE = "assets"
 GAME_API_PROFILE = "game-api"
 GAME_WORKER_PROFILE = "game-worker"
 AUTH_PROVIDER_PROFILE = "auth-provider"
+COMMUNITY = "community"
+COMMUNITY_ROOT = "slime-community"
+COMMUNITY_ENTRY = "backend.app:create_app"
+COMMUNITY_PORT = 18082
 WORKFLOW_GATEWAY = "gateway"
 WORKFLOW_GUI = "gui"
 WORKFLOW_REVIEW = "review"
@@ -52,6 +56,12 @@ GAME_PROFILES = (GAME_API_PROFILE, GAME_WORKER_PROFILE)
 
 GAME = ["bash", "scripts/dev_game.sh"]
 PROFILES = {
+    COMMUNITY: dict(cwd=COMMUNITY_ROOT, port=COMMUNITY_PORT, group="SOCIAL",
+                    command=[".venv/bin/python", "-m", "uvicorn", COMMUNITY_ENTRY, "--factory",
+                             "--host", "127.0.0.1", "--port", str(COMMUNITY_PORT), "--no-access-log"],
+                    watch=COMMUNITY_ENTRY, flags=["-m", "uvicorn"], healthcheck="/v1/community/ready",
+                    setup=["make", "setup"], setup_files=[".venv/bin/python", "dist/index.html"],
+                    timeout=600),
     "game-db": dict(cwd="slime-server", port=15433, project="slime-game-dev", container="game-db",
                     compose="compose.dev-db.yaml", create=GAME + ["db"]),
     "asset-db": dict(cwd="slime-assets", port=25432, project="slime-assets-local", container="asset-db",
@@ -66,6 +76,8 @@ PROFILES = {
 
 def defaults(root):
     services = {}
+    if (root / COMMUNITY_ROOT / "backend/app.py").is_file():
+        services[COMMUNITY] = {"profile": COMMUNITY}
     if (root / "slime-server/compose.dev-db.yaml").is_file():
         services.update({"game-db": {"profile":"game-db"}, "worker":{"profile":GAME_WORKER_PROFILE},
                          "api":{"profile":GAME_API_PROFILE, "after":["worker"]}})

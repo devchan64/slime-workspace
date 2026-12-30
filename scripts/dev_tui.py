@@ -53,6 +53,9 @@ SPACE_KEY = " "
 CONFIRM_KEY = "y"
 MARK_ALL_KEY = "a"
 CLEAR_MARKS_KEY = "c"
+PREVIOUS_PAGE_KEY = "p"
+NEXT_PAGE_KEY = "n"
+MONITOR_FIXED_LINES = 9  # 제목·열 이름과 선택 항목 상세·조작부
 
 
 def asset_profile():
@@ -669,7 +672,7 @@ def help_lines(name, spec, width):
         restart = infra.display_command(infra.compose(spec, "restart"))
     entries = [
         "조작",
-        "  목록 Home/End 처음·끝  PgUp/PgDn 한 화면 이동",
+        "  목록 Home/End 처음·끝  PgUp/PgDn 또는 p/n 이전·다음 페이지",
         "  m 선택 전환  g 그룹 선택  a 전체 선택·해제  c 해제",
         "  대소문자 구분 없음 · 선택 표시가 있으면 s/x로 일괄 계획 열기",
         "  y 계획 실행  c 중단 요청  b 진행 기록  t 이전 대상 다시 계획",
@@ -743,6 +746,7 @@ SERVICE_ROLES = {
     infra.WORKFLOW_GUI: "워크플로 화면·맵 편집기",
     infra.WORKFLOW_REVIEW: "검수 빌드·진행 상태",
     "frontend": "게임 클라이언트",
+    infra.COMMUNITY: "커뮤니티 웹·API",
 }
 
 
@@ -1207,6 +1211,22 @@ def read_key(screen):
     return key + 32 if ord("A") <= key <= ord("Z") else key
 
 
+class MonitorPage(NamedTuple):
+    start: int
+    stop: int
+    size: int
+    number: int
+    total: int
+
+
+def monitor_page(index: int, count: int, height: int) -> MonitorPage:
+    """선택한 서비스·PID 행을 기준으로 창 크기와 펼침 상태에 맞는 페이지를 계산한다."""
+    size = max(1, height - MONITOR_FIXED_LINES)
+    number = index // size
+    start = number * size
+    return MonitorPage(start, min(start + size, count), size, number + 1, (count + size - 1) // size)
+
+
 def navigation_index(key, index, count, rows):
     """한 줄 이동은 순환하고 페이지 이동은 목록 양 끝에서 멈춘다."""
     if key in (curses.KEY_UP, ord("k")):
@@ -1217,9 +1237,11 @@ def navigation_index(key, index, count, rows):
         return 0
     if key == curses.KEY_END:
         return count - 1
-    if key == curses.KEY_PPAGE:
-        return max(0, index - rows)
-    if key == curses.KEY_NPAGE:
+    if key in (curses.KEY_PPAGE, ord(PREVIOUS_PAGE_KEY)):
+        return index - rows if index >= rows else index
+    if key in (curses.KEY_NPAGE, ord(NEXT_PAGE_KEY)):
+        if index // rows == (count - 1) // rows:
+            return index
         return min(count - 1, index + rows)
     return None
 
@@ -1652,7 +1674,11 @@ def console(screen, services, logs, repositories=()):
                 title = " 조회 중 ·" + title
             if save_failed:
                 title = " 설정 저장 실패 " + title
-            title_line(title)
+            page = monitor_page(index, len(tree), height)
+            page_label = f" {page.number}/{page.total}쪽"
+            if page.total > 1:
+                page_label += " p/n"
+            title_line(page_label + title)
             wide = width >= 56
             name_width = 19 if width >= 50 else 11
             prefix = "    GROUP   " if width >= 74 else "   "
@@ -1666,9 +1692,8 @@ def console(screen, services, logs, repositories=()):
             if width >= 100:
                 header = header.ljust(90) + "REQUIRES"
             line(1, header.ljust(width - 1), curses.A_REVERSE | colors["title"])
-            rows = max(1, height - 9)
-            start = max(0, min(index - rows // 2, len(tree) - rows))
-            for i, (key, child) in enumerate(tree[start:start + rows], start):
+            rows = page.size
+            for i, (key, child) in enumerate(tree[page.start:page.stop], page.start):
                 mark = ">" if i == index else " "
                 port = services[key]["port"]
                 members = groups[key]
@@ -1708,7 +1733,7 @@ def console(screen, services, logs, repositories=()):
                 if i == index:
                     text += " " * max(0, width - 1 - sum(map(cell_width, text)))
                     style = colors["title"] | curses.A_REVERSE | curses.A_BOLD
-                y = 2 + i - start
+                y = 2 + i - page.start
                 # 정상 행은 상태 열만 강조해 서비스명과 경고가 눈에 띄게 한다.
                 highlight_status = not child and i != index and tone == JOB_SUCCESS_TONE
                 line(y, text, 0 if highlight_status else style)
@@ -1742,9 +1767,10 @@ def console(screen, services, logs, repositories=()):
                     line(height - 7, f" {name}  {health[name]}  PID {len(members)}개", colors["title"])
                 line(height - 6, " 시작    " + infra.display_command(spec["command"]))
                 line(height - 5, (" PID     " if len(members) > 1 else " 재시작  ") + detail)
-            if width >= 80 and rows - len(tree) >= 3:
-                line(2 + len(tree), " STEP 시작 순서 · 종료는 역순    ▶ PID 펼치기    PID 뒤 * 포트 수신", curses.A_DIM)
-            if len(tree) < rows:
+            visible_count = page.stop - page.start
+            if width >= 80 and rows - visible_count >= 3:
+                line(2 + visible_count, " STEP 시작 순서 · 종료는 역순    ▶ PID 펼치기    PID 뒤 * 포트 수신", curses.A_DIM)
+            if visible_count < rows:
                 role = SERVICE_ROLES.get(name, spec["group"])
                 caption = f" {role}  "
                 line(height - 8, caption + "─" * max(0, width - 1 - sum(map(cell_width, caption))),

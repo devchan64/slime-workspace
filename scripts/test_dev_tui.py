@@ -8,6 +8,73 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_monitor_pages_preserve_selection_and_cover_every_row(self):
+        for height in (10, 12, 16, 25, 60):
+            for count in (1, 3, 7, 14, 40):
+                pages = [dev.monitor_page(i, count, height) for i in range(count)]
+                self.assertEqual([i for page in dict.fromkeys(pages) for i in range(page.start, page.stop)],
+                                 list(range(count)))
+                for index, page in enumerate(pages):
+                    self.assertTrue(page.start <= index < page.stop <= count)
+                    self.assertEqual(page.total, pages[-1].number)
+                    self.assertLessEqual(page.stop - page.start, height - 9)
+                    for key, step in ((dev.curses.KEY_PPAGE, -1), (ord("p"), -1),
+                                      (dev.curses.KEY_NPAGE, 1), (ord("n"), 1)):
+                        target = dev.navigation_index(key, index, count, page.size)
+                        self.assertEqual(pages[target].number, min(page.total, max(1, page.number + step)))
+                        if page.number == pages[target].number:
+                            self.assertEqual(target, index)
+
+    def test_monitor_screen_keeps_marks_and_selection_across_pages_and_resize(self):
+        from unittest.mock import Mock, patch
+
+        services = {f"svc{i}": self.spec for i in range(10)}
+        states = {name: (set(), set(), False) for name in services}
+        screen = Mock()
+        screen.getmaxyx.return_value = (13, 90)
+        frame = {}
+        screen.erase.side_effect = frame.clear
+        screen.addnstr.side_effect = lambda y, x, text, *args: frame.update({y: text})
+        steps = iter([
+            ("1/3쪽", 2, "svc0", ord("m")),
+            ("1/3쪽", 2, "svc0", ord("n")),
+            ("2/3쪽", 2, "svc4", dev.curses.KEY_NPAGE),
+            ("3/3쪽", 2, "svc8", ord("n")),
+            ("3/3쪽", 2, "svc8", dev.curses.KEY_RESIZE),
+            ("2/2쪽", 4, "svc8", ord("p")),
+            ("1/2쪽", 4, "svc2", ord("q")),
+        ])
+
+        def read():
+            if "조회 중" in frame[screen.getmaxyx.return_value[0] - 7]:
+                return -1
+            label, row, service, key = next(steps)
+            self.assertIn(label, frame[0])
+            self.assertIn(service, frame[row])
+            self.assertIn(">", frame[row])
+            if key != ord("m"):
+                self.assertIn("선택 1", frame[0])
+            if key == dev.curses.KEY_RESIZE:
+                screen.getmaxyx.return_value = (15, 90)
+            return key
+
+        screen.getch.side_effect = read
+        with patch.object(dev, "inspect_services", return_value=(states, {}, {})):
+            dev.console(screen, services, self.logs)
+        self.assertIsNone(next(steps, None))
+
+    def test_community_does_not_start_or_stop_game_services(self):
+        root = self.logs.parent
+        config = {"services": {name: {"profile": name} for name in ("community", "game-db")}}
+        config["services"]["api"] = {"profile": "game-api"}
+        (root / "dev.local.yaml").write_text(yaml.safe_dump(config))
+        services = dev.load(root)
+        self.assertEqual(dev.infra.batch_steps(services, "community"), (("community",),))
+        self.assertEqual(dev.infra.batch_steps(services, ["game-db", "api"], stop=True),
+                         (("api",), ("game-db",)))
+        self.assertNotEqual(services["api"]["group"], services["community"]["group"])
+        self.assertTrue(dev.matches(services["community"], services["community"]["command"]))
+
     def test_panel_access_depends_on_service_state_not_title(self):
         self.assertEqual(set(dev.PANEL_TITLES), set(dev.ConsolePanel))
         for running in (True, False):

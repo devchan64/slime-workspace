@@ -74,6 +74,8 @@ class ConsoleTest(unittest.TestCase):
                          (("api",), ("game-db",)))
         self.assertNotEqual(services["api"]["group"], services["community"]["group"])
         self.assertTrue(dev.matches(services["community"], services["community"]["command"]))
+        self.assertIn("operations.development:create_app", services["community"]["command"])
+        self.assertTrue(dev.matches(services["community"], ["python", "-m", "uvicorn", "backend.app:create_app"]))
 
     def test_panel_access_depends_on_service_state_not_title(self):
         self.assertEqual(set(dev.PANEL_TITLES), set(dev.ConsolePanel))

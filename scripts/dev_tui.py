@@ -253,6 +253,9 @@ def load(root):
 def matches(spec, argv):
     # Match the interpreter's script, including node_modules/.bin/vite.
     script = spec["watch"]
+    # 이전 실행기로 기동한 커뮤니티도 첫 전환까지 TUI에서 관리한다.
+    if script == infra.COMMUNITY_ENTRY and infra.COMMUNITY_LEGACY_ENTRY in argv[:6]:
+        script = infra.COMMUNITY_LEGACY_ENTRY
     # Keep the previous API controllable until the first switch to the local adapter.
     if spec.get("profile") == infra.GAME_API_PROFILE and spec.get("auth_setup") and "app.postgres_game_api:create_game_api" in argv[:6]:
         script = "app.postgres_game_api:create_game_api"

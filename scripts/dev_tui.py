@@ -138,6 +138,40 @@ def configure_workflow_ports(services):
 LOCAL_API_LAUNCHER = ("bash", "../slime-security/local_cognito/run.sh", "api")
 
 
+LOGIN_API = infra.LOGIN_API
+LOGIN_ENTRY = "local_cognito.bridge:create_login_api"
+LOGIN_PORT = 18766
+LOGIN_PROVIDER = infra.LOGIN_PROVIDER
+GAME_DATABASE = "game-db"
+GAME_FRONTEND = "frontend"
+
+
+def separate_local_login(services):
+    """기존 로컬 Cognito 설정만 확장한다. 공개판과 사용자 지정 인증 구성은 유지한다."""
+    if LOGIN_API in services:
+        return
+    for name, api in list(services.items()):
+        if not isinstance(api, dict) or api.get("command") != list(LOCAL_API_LAUNCHER):
+            continue
+        if not api.get("auth_ready") or LOGIN_PROVIDER not in services or GAME_DATABASE not in services:
+            continue
+        services[LOGIN_API] = dict(
+            cwd=infra.PROFILES[infra.GAME_API_PROFILE]["cwd"], port=LOGIN_PORT,
+            profile=infra.LOGIN_PROFILE, auth_record=api.get("auth_record", "cognito-ready"),
+            command=[*LOCAL_API_LAUNCHER[:-1], LOGIN_API], watch=LOGIN_ENTRY,
+            flags=["-m", "uvicorn"], healthcheck=api.pop("auth_ready"),
+            requires=[GAME_DATABASE, LOGIN_PROVIDER],
+        )
+        api["login_setup"] = True
+        api["requires"] = [dep for dep in api.get("requires", [GAME_DATABASE]) if dep != LOGIN_PROVIDER]
+        frontend = services.get(GAME_FRONTEND)
+        if isinstance(frontend, dict) and frontend.get("auth_ready"):
+            dependencies = frontend.get("requires", [])
+            frontend["requires"] = [dep for dep in dependencies if dep not in (LOGIN_PROVIDER, name, LOGIN_API)]
+            frontend["requires"].append(LOGIN_API)
+        return
+
+
 REVIEW_MAP_ENV = "SLIME_REVIEW_MAP_SNAPSHOT"
 REVIEW_MAP_SESSION = "review_map_session"
 REVIEW_CACHE = "review-maps"
@@ -199,6 +233,7 @@ def load(root):
         services = infra.defaults(root)
     if not isinstance(services, dict) or not services:
         raise ServiceConfigError("services 목록을 확인하세요")
+    separate_local_login(services)
     for name, spec in services.items():
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
             raise ServiceConfigError("서비스 이름 오류")
@@ -740,7 +775,8 @@ SERVICE_ROLES = {
     "postgres": "콘텐츠 편집 DB",
     "redis": "콘텐츠 메시지 전달",
     "asset-db": "에셋 등록 DB",
-    "cognito": "개발 계정 인증",
+    LOGIN_PROVIDER: "개발 계정 발급",
+    LOGIN_API: "로그인·세션 API",
     "worker": "게임 처리·정산",
     "api": "게임 API",
     "assets": "에셋 편집·발행",
@@ -889,14 +925,18 @@ def dependency_lines(name, services, states, health=None):
                  if v.get("profile") in game}
         if all(k in peers for k in game):
             db, api, worker = (peers[k] for k in game)
-            if services[api].get("auth_ready"):
+            if services[api].get("auth_setup"):
                 yield f"첫 실행  1 {db} HEALTHY 및 인증 서비스 READY 확인"
                 yield f"         2 {api} Setup (u → d → y)"
             else:
                 yield f"첫 실행  1 {db} s → y (HEALTHY 확인)"
                 yield f"  2 공유 Setup 1회 (u → d → y) · {api} 또는 {worker}"
             yield f"         3 {worker} s → y → 4 {api} s → y (READY 확인)"
-            yield f"재설치 전 {api}와 {worker}를 모두 종료하세요."
+            if services[api].get("login_setup"):
+                yield f"로그인  {LOGIN_PROVIDER} → {LOGIN_API} → {GAME_FRONTEND} · 게임 API와 독립"
+                yield f"재설치 전 {api}, {worker}, {LOGIN_API}를 종료하세요."
+            else:
+                yield f"재설치 전 {api}와 {worker}를 모두 종료하세요."
     else:
         for dep in deps:
             yield infra.next_step(dep, services, states) if dep in states else f"{dep} 조회 중"

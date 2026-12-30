@@ -8,6 +8,31 @@ from scripts import dev_tui as dev
 
 
 class ConsoleTest(unittest.TestCase):
+    def test_local_login_can_start_without_game_processes(self):
+        services = {
+            "api": dict(profile="game-api", command=list(dev.LOCAL_API_LAUNCHER), auth_ready="/v1/auth/local/ready",
+                        requires=["game-db", "cognito"]),
+            "cognito": {}, "game-db": {},
+            "frontend": dict(auth_ready="/v1/auth/local/ready", requires=["api", "cognito"]),
+        }
+        dev.separate_local_login(services)
+        self.assertEqual(services["auth"]["port"], 18766)
+        self.assertEqual(services["auth"]["requires"], ["game-db", "cognito"])
+        self.assertEqual(services["auth"]["healthcheck"], "/v1/auth/local/ready")
+        self.assertNotIn("auth_ready", services["api"])
+        self.assertEqual(services["api"]["requires"], ["game-db"])
+        self.assertEqual(services["frontend"]["requires"], ["auth"])
+        related = dev.infra.action_services("api", dev.infra.SETUP_AUTH, services)
+        self.assertEqual(set(related), {"api", "auth", "cognito", "game-db"})
+        states = {name: (set(), set(), False) for name in related}
+        states["auth"] = ({1}, {1}, True)
+        reason, _ = dev.infra.dependency_notice("api", dev.infra.SETUP_AUTH, services, states)
+        self.assertIn("로그인 API", reason)
+        public = {"api": dict(command=["bash", "scripts/dev_game.sh", "api"])}
+        dev.separate_local_login(public)
+        self.assertNotIn("auth", public)
+
+
     def test_monitor_pages_preserve_selection_and_cover_every_row(self):
         for height in (10, 12, 16, 25, 60):
             for count in (1, 3, 7, 14, 40):

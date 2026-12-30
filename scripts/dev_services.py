@@ -16,6 +16,9 @@ from typing import NamedTuple
 ASSET_PROFILE = "assets"
 GAME_API_PROFILE = "game-api"
 GAME_WORKER_PROFILE = "game-worker"
+LOGIN_API = "auth"
+LOGIN_PROVIDER = "cognito"
+LOGIN_PROFILE = "local-login"
 AUTH_PROVIDER_PROFILE = "auth-provider"
 COMMUNITY = "community"
 COMMUNITY_ROOT = "slime-community"
@@ -459,6 +462,8 @@ def workflow_install_plan(spec):
 
 
 def setup_hint(name, spec):
+    if spec.get("profile") == LOGIN_PROFILE:
+        return "api에서 게임 Setup 또는 인증 설정을 확인하세요."
     issue = next((item for item in workflow_setup_issues(spec) if item.required), None)
     if issue:
         return f"{name} Setup 필요 · {issue.label} · " + ("u → f → y · " if issue.install else "") + issue.remedy
@@ -486,7 +491,7 @@ def needs_setup(spec, *, game_only=False):
         return True
     if any(not (root / path).is_file() for path in spec.get("setup_files", [])):
         return True
-    if spec.get("profile") in GAME_PROFILES:
+    if spec.get("profile") in (*GAME_PROFILES, LOGIN_PROFILE):
         folder = root / ".local/dev-game"
         record = folder / "ready"
         if not game_only and spec.get("auth_record"):
@@ -651,14 +656,25 @@ def requires_service_dependencies(action, spec):
     return action in (SETUP_SERVICE, SETUP_AUTH) and spec.get("profile") in GAME_PROFILES
 
 
+def action_dependencies(spec, action):
+    # 로컬 인증 매핑을 만드는 설치 단계에서만 게임 API에 발급기가 필요하다.
+    dependencies = list(spec.get("requires", []))
+    if action in (SETUP_SERVICE, SETUP_AUTH) and spec.get("login_setup"):
+        dependencies.append(LOGIN_PROVIDER)
+    return dependencies
+
+
 def action_services(name, action, services):
     """확인 화면과 실행 직전 재검사에서 같은 범위의 상태를 요구한다."""
     spec = services[name]
     required = {name}
     if requires_service_dependencies(action, spec):
-        required.update(spec.get("requires", []))
+        required.update(action_dependencies(spec, action))
     if action in (STOP_SERVICE, RESTART_SERVICE):
         required.update(dependents(name, services))
+    if action in (SETUP_SERVICE, SETUP_AUTH) and spec.get("profile") in GAME_PROFILES:
+        if services.get(LOGIN_API, {}).get("profile") == LOGIN_PROFILE:
+            required.add(LOGIN_API)
     if action == SETUP_SERVICE and spec.get("profile") in GAME_PROFILES:
         required.update(k for k, item in services.items() if item.get("profile") in GAME_PROFILES)
     return {k: item for k, item in services.items() if k in required}
@@ -672,6 +688,9 @@ def dependency_notice(name, action, services, states, health=None):
     missing = [k for k in related if k not in states]
     if missing:
         return "상태 조회 중 · " + ", ".join(missing), ""
+    if (action in (SETUP_SERVICE, SETUP_AUTH) and LOGIN_API in related
+            and related[LOGIN_API].get("profile") == LOGIN_PROFILE and active(states[LOGIN_API])):
+        return "Setup 전에 로그인 API(auth)를 종료하세요.", ""
     if action == SETUP_AUTH:
         spec = services[name]
         if not spec.get("auth_setup") or spec.get("profile") != GAME_API_PROFILE:
@@ -681,7 +700,7 @@ def dependency_notice(name, action, services, states, health=None):
         if needs_setup(spec, game_only=True):
             return "게임 환경 전체 Setup 필요 · u → d → y", ""
     if requires_service_dependencies(action, services[name]):
-        for dep in services[name].get("requires", []):
+        for dep in action_dependencies(services[name], action):
             # Reuse the last screen snapshot. Confirmed actions always recheck live.
             if health is not None and dep in health and health[dep] != HEALTH_SETUP:
                 if services[dep].get("healthcheck") == REVIEW_HEALTH_PATH:
